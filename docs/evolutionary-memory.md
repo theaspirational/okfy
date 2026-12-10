@@ -65,7 +65,7 @@ from `okfy_show`, not a hash of rendered body text. A tool may not have shown
 the entire page: don't submit truncated text as a replacement.
 
 **Create or edit** with the existing
-`okfy_write(concept_id, expect_sha256, actor?, content? | patch?, note?, evidence?, operation_id?)`.
+`okfy_write(concept_id, expect_sha256, actor?, content? | patch?, note?, evidence?, operation_id?, write_origin?)`.
 For example:
 
 ```json
@@ -142,6 +142,21 @@ paths are checked at filing and consumption; `supersedes` replaces a
 *proposal*, never an active page. An agent can propose an initial page while it is
 absent; filing does not create the active concept. CLI `okfy write` refuses
 instead of filing; use `okfy propose` for review.
+
+**Why a write was made (`write_origin`, optional).** A caller that runs memory reviews can
+state why the review started, as a structured record of its own:
+`{"kind":"memory-review","trigger":"cache-ttl","seq":[1451,1610]}` or
+`{"kind":"memory-review","trigger":"gap","gap":3,"seq":[980,1199]}`. `trigger` is one of
+`early`, `cache-ttl`, `context-full`, `gap`, `manual`, `proactive`, `unknown`; `gap` is
+given exactly with the trigger `gap`; `seq` is the first and last position of the reviewed
+source in the caller's own log and may be left out. The commit subject then starts
+`memory(cache-ttl): ` or `memory(gap #3): ` instead of `memory: `, and `seq` is the trailer
+`Okfy-Review-Seq: 980-1199`, so `git log --oneline` shows where a change came from. Anything
+else is refused unchanged (`E_MEMORY_OPERATION`). `write_origin` is part of the request an
+`operation_id` is bound to, like `actor` and `note`; a request without it is the request it
+always was, with the subject `memory: `. It is unrelated to the ledger field `origin`
+(`agent-direct`), names no one (the commit's author stays the `actor`), and
+`okfy_reorganize` does not take it.
 
 ## Results and reconciliation
 

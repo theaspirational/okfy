@@ -93,6 +93,56 @@ def digest(data):
     return hashlib.sha256(data).hexdigest() if data is not None else p.ABSENT
 
 
+# Why a memory review that writes was started. The caller states it as a fact of its own; this list is
+# closed here, so a commit subject never carries a word this module did not choose.
+REVIEW_TRIGGERS = ("early", "cache-ttl", "context-full", "gap", "manual", "proactive", "unknown")
+REVIEW_SEQ_TRAILER = "Okfy-Review-Seq"
+_ORIGIN_SHAPE = ('write_origin is {"kind": "memory-review", "trigger": one of ' + ", ".join(REVIEW_TRIGGERS)
+                 + '}, with "gap" (a whole number) exactly when the trigger is gap, and optionally '
+                   '"seq": [first, last] of the reviewed source')
+
+
+def _whole(value):
+    return type(value) is int and 0 <= value <= 2 ** 53 - 1
+
+
+def check_write_origin(origin):
+    """The caller's record of why this operation was made, in its one canonical form, or a refusal.
+
+    Not the ledger's `origin` (`agent-direct`, `revert`): that one names the channel a change came by.
+    This one names the caller's reason and is used for the commit subject (`memory(cache-ttl): ...`,
+    `memory(gap #3): ...`) and, for `seq`, a trailer. Nothing of the refused value is echoed."""
+    if origin is None:
+        return None
+    if not isinstance(origin, dict) or not all(isinstance(key, str) for key in origin) \
+            or set(origin) - {"kind", "trigger", "gap", "seq"} or origin.get("kind") != "memory-review":
+        refuse(_ORIGIN_SHAPE)
+    trigger = origin.get("trigger")
+    if not isinstance(trigger, str) or trigger not in REVIEW_TRIGGERS:
+        refuse(_ORIGIN_SHAPE)
+    out = {"kind": "memory-review", "trigger": trigger}
+    if ("gap" in origin) != (trigger == "gap"):
+        refuse(_ORIGIN_SHAPE)
+    if "gap" in origin:
+        if not _whole(origin["gap"]):
+            refuse(_ORIGIN_SHAPE)
+        out["gap"] = origin["gap"]
+    if "seq" in origin:
+        seq = origin["seq"]
+        if not isinstance(seq, (list, tuple)) or len(seq) != 2 or not all(_whole(n) for n in seq) \
+                or seq[0] > seq[1]:
+            refuse(_ORIGIN_SHAPE)
+        out["seq"] = [seq[0], seq[1]]
+    return out
+
+
+def write_origin_subject(origin):
+    """`memory`, or `memory(<trigger>)` / `memory(gap #N)` for a checked origin."""
+    if not origin:
+        return "memory"
+    return f"memory(gap #{origin['gap']})" if origin["trigger"] == "gap" else f"memory({origin['trigger']})"
+
+
 def git(bundle, *args):
     try:
         return run_git(bundle.root, *args, check=True, capture_output=True).stdout
@@ -134,6 +184,9 @@ class Operation:
         self.request = digest(json.dumps(request, ensure_ascii=True, sort_keys=True,
                                          separators=(",", ":")).encode())
         self.expected = request["bases"] if "bases" in request else {request["write"]: request["base"]}
+        # Present only when the caller gave one (so a request without it has the digest it always had),
+        # and already checked: the subject below is formed from the very record the digest covers.
+        self.write_origin = request.get("write_origin")
         marker = bundle.root / ".git"
         if marker.is_symlink() or not marker.is_dir() or (
                 Path(os.fsdecode(git(bundle, "rev-parse", "--show-toplevel").removesuffix(b"\n")))
@@ -298,7 +351,9 @@ class Operation:
                                        "operation": action, "sha256": versions[cid]})
             p.append_log(b, f"direct: {description} by {actor} ({self.id})"
                          + (f" — {' '.join(note.split())}" if note else ""))
-            p._commit(b, paths, f"memory: {description}\n\nOkfy-Operation: {self.id}",
+            seq = (self.write_origin or {}).get("seq")
+            p._commit(b, paths, f"{write_origin_subject(self.write_origin)}: {description}\n\nOkfy-Operation: {self.id}"
+                      + (f"\n{REVIEW_SEQ_TRAILER}: {seq[0]}-{seq[1]}" if seq else ""),
                       actor=actor, scoped=True)
             commit = head(b)
             self.result = self.verify(commit)

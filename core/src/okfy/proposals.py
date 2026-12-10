@@ -2347,7 +2347,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
 def write_direct(bundle: Bundle, concept_id: str, *, actor: str, expect_sha256: str,
                  text: str | None = None, patch: list[dict] | None = None,
                  note: str = "", observed: dict | None = None,
-                 archetype=None, evidence=None, operation_id=None) -> dict:
+                 archetype=None, evidence=None, operation_id=None, write_origin=None) -> dict:
     """An AGENT's write that lands without review — only for a concept whose
     type `meta/purpose.md` lists under `direct.types`, or whose path is in
     a configured direct prefix. In type routing, anything outside the lane is
@@ -2385,6 +2385,11 @@ def write_direct(bundle: Bundle, concept_id: str, *, actor: str, expect_sha256: 
     line, one commit. `observed` is the MCP adapter's session trace; its
     counters (not its read set) go on the ledger row.
 
+    `write_origin` (path routing only) is the caller's structured reason for
+    the write, `evolution.check_write_origin`: it is part of the request an operation ID
+    is bound to, and forms the commit subject. It is not the ledger's
+    `origin`, which stays `agent-direct`.
+
     Returns `{persisted, channel: "direct", id, action, sha256, origin}` —
     `sha256` is the new file's, so a second write needs no re-read."""
     actor = check_actor(actor)
@@ -2404,26 +2409,32 @@ def write_direct(bundle: Bundle, concept_id: str, *, actor: str, expect_sha256: 
                 "exist — pass content to create it")
     with review_lock(bundle, direct=True):
         return _write_direct(bundle, concept_id, actor, expect_sha256, text, hunks,
-                             note, observed, archetype, create, evidence, operation_id)
+                             note, observed, archetype, create, evidence, operation_id, write_origin)
 
 
 def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: str,
                   text: str | None, hunks: list[dict] | None, note: str,
-                  observed: dict | None, archetype, create: bool, evidence, operation_id) -> dict:
+                  observed: dict | None, archetype, create: bool, evidence, operation_id,
+                  write_origin=None) -> dict:
     propose_instead = "file a proposal instead (okfy propose / okfy_propose)"
     policy = checked_direct_policy(bundle)
     by_path = isinstance(policy, PathPolicy)
     if operation_id is not None and (not by_path or concept_id in policy.proposal_only):
         raise ValueError("operation_id is only supported for direct memory operations")
+    if write_origin is not None and (not by_path or concept_id in policy.proposal_only):
+        raise ValueError("write_origin is only supported for direct memory operations")
     if by_path:
         from okfy import evolution
         if concept_id in policy.proposal_only:
             evolution.regular_path(bundle, bundle.root / f"{concept_id}.md")
             raise ValueError(f"{E_DIRECT_LANE}: {concept_id} is proposal-only — {propose_instead}")
         evolution.ordinary_path(bundle, policy, concept_id)
+        write_origin = evolution.check_write_origin(write_origin)
         operation = evolution.Operation(bundle, policy, operation_id, {
             "write": concept_id, "base": expect_sha256, "actor": actor,
-            "text": text, "patch": hunks, "note": note, "evidence": evidence})
+            "text": text, "patch": hunks, "note": note, "evidence": evidence,
+            # Only when given: a request without a write_origin keeps the digest it had before the field.
+            **({"write_origin": write_origin} if write_origin is not None else {})})
         if operation.result:
             return operation.write_result(concept_id)
     elif policy is None:

@@ -5,6 +5,16 @@ their history is not something this file can verify.
 
 ## Unreleased
 
+### okfy_write(write_origin=...): the commit subject says which review made the change
+
+`okfy_write` takes an optional structured `write_origin`
+(`{kind: "memory-review", trigger, gap?, seq?}`, a closed list of triggers) for
+path-routed direct writes. The commit subject becomes `memory(cache-ttl): write: <id>` or
+`memory(gap #3): write: <id>`, and `seq` goes into the trailer `Okfy-Review-Seq`. Without
+`write_origin` nothing changes: the same subject, and the same request digest for an
+`operation_id`, so an operation committed before this field replays as before. See
+[evolutionary memory](docs/evolutionary-memory.md).
+
 An audit of v0.29 found three issues in the shipped tool. The three fixes below do not change
 how `okfy query` ranks a single bundle. The contributed retrieval change (the first of the
 contributed subsections below) does: it moves the retrieval code digest (see there), and

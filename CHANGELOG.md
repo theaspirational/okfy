@@ -5,6 +5,23 @@ their history is not something this file can verify.
 
 ## Unreleased
 
+### `okfy migrate seed-uid`: a bundle made from a shared seed gets its own uid
+
+An installer that unpacks one pinned seed commit for every install had no way to give each
+bundle its own identity: `okfy init` refuses a directory that already holds the seed, and
+`okfy migrate ids` derives `bundle_uid` from the commit that created `meta/purpose.md`, which
+all those bundles share. `okfy migrate seed-uid <bundle>` writes a random uuid4 as `bundle_uid`
+into `meta/purpose.md` and commits that file alone. It prints one line,
+`{"bundle_uid":"…","commit":"…"}`.
+
+It takes a fresh seed only. Before any write it refuses (exit 2) a bundle that is not a
+clean standalone repository with a commit (`E_SEED_UID_STATE`), that already has a
+`bundle_uid` key, valid or not (`E_SEED_UID_PRESENT`), or that has a page with an `okf_id`
+(`E_SEED_UID_NOT_FRESH`). If the line was written and its commit cannot be confirmed, it exits
+3 with `E_SEED_UID_UNCONFIRMED`: that copy may be changed and is not to be used or run again.
+No page gets an `okf_id`, `log.md` is not written, and `okfy migrate ids`, `okfy init` and
+the MCP server are unchanged.
+
 ### okfy_write(write_origin=...): the commit subject says which review made the change
 
 `okfy_write` takes an optional structured `write_origin`

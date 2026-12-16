@@ -125,7 +125,10 @@ def build_server(path: Path, journal: Path | None = None,
                    n: int = 10, expand: bool = True, include_stale: bool = True,
                    max_tokens: int = render.DEFAULT_QUERY_MAX_TOKENS,
                    passages: bool = False,
-                   passage_tokens: int = DEFAULT_PASSAGE_TOKENS) -> dict:
+                   passage_tokens: int = DEFAULT_PASSAGE_TOKENS,
+                   exclude_type: list[str] | None = None,
+                   period_from: str | None = None, period_to: str | None = None,
+                   sort: str = "relevance") -> dict:
         """Search this OKFy bundle/workspace. Returns ranked snippets
         (id, type, title, description, score) plus expanded_query + notes.
         On a workspace, results are federated: grouped by role
@@ -177,12 +180,28 @@ def build_server(path: Path, journal: Path | None = None,
         file is read. On a workspace, passages=true is refused with
         E_PASSAGES_WORKSPACE before any query runs: point the server at a
         member bundle's own path, or call again without passages for the
-        federated result."""
+        federated result.
+
+        Dated concepts (bundle mode only): a concept may carry period_start
+        and period_end in its frontmatter (e.g. one timeline entry per memory
+        review). exclude_type drops whole types from the ranking, e.g.
+        ["timeline"] so dated entries do not crowd out topic pages.
+        period_from / period_to (a bare date like 2026-12-16, which covers
+        that whole day, or an ISO 8601 timestamp) keep only concepts whose
+        period overlaps the window; either may be left out, and a concept
+        with no period never matches. sort is "relevance" (default),
+        "period" (oldest period_start first) or "period_desc" (newest
+        first); hits with no period go last. A hit with a period carries
+        period_start / period_end. A date that does not parse, or another
+        sort, is refused with E_QUERY_PERIOD. A workspace ignores all four."""
         out = handlers.safe_call(handlers.h_query, target, text, type_=type,
                                  tag=tag, n=n, expand=expand,
                                  include_stale=include_stale,
                                  max_tokens=max_tokens, session=session,
-                                 passages=passages, passage_tokens=passage_tokens)
+                                 passages=passages, passage_tokens=passage_tokens,
+                                 exclude_type=exclude_type,
+                                 period_from=period_from, period_to=period_to,
+                                 sort=sort)
         if jrnl is not None and "error" not in out:
             top_ids = handlers.surfaced_ids(out)
             jrnl.write("query", query_sha256=query_sha256(text),

@@ -5,6 +5,15 @@ their history is not something this file can verify.
 
 ## Unreleased
 
+### `okfy_reorganize` can delete a page
+
+`action: "delete"` removes `source` in one commit, with the same retirement checks as move and
+merge (supersession, evidence references, lexicon, purpose suite, open proposals). An optional
+`destination` names an existing page that replaces it: links to `source` are rewritten to point
+there, and `destination` itself is left as it is (it is not in `bases`). With no `destination`,
+a page that still links to `source` refuses the delete. `destination` is now optional for this
+action only. A memory review uses it to retire a page after the page that replaces it is written.
+
 ### `write_origin` takes the trigger `quiet`
 
 A memory review may now say it was started as the quiet idle start: `{kind: "memory-review",

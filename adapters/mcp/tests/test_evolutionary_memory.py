@@ -773,3 +773,50 @@ def test_policy_change_during_proposal_reply(root, monkeypatch):
     assert out.get("effect") == "filed", out
     assert out["persisted"] and out["channel"] == "proposal" and out["warnings"]
     assert out["proposal"] == filed and out["path"] == f"{filed}.md"
+
+
+def test_delete_retires_a_page_and_points_its_backlinks_at_the_replacement(root):
+    s = build_server(root)
+    a, b, fresh = "notes/a", "notes/b", "notes/fresh"
+    assert tool(s, "okfy_write", concept_id=fresh, expect_sha256="absent", content="The current answer.",
+                actor=ACTOR, operation_id=ident())["effect"] == "committed"
+    old = git(root, "rev-parse", "HEAD")
+    # b links to a: without a replacement the delete is refused and nothing changes.
+    plain = request("delete", a, None, {a: sha(root, a)})
+    refused = tool(s, "okfy_reorganize", **plain)
+    assert "links to notes/a" in refused["message"]
+    # A destination that does not exist, or a destination in bases, is refused too.
+    for args in ({**plain, "destination": "notes/missing", "bases": {a: sha(root, a), b: sha(root, b)}},
+                 {**plain, "destination": fresh, "bases": {a: sha(root, a), b: sha(root, b),
+                                                           fresh: sha(root, fresh)}},
+                 {**plain, "destination": fresh}):
+        assert "error" in tool(s, "okfy_reorganize", **args)
+    assert git(root, "rev-parse", "HEAD") == old and not git(root, "status", "--porcelain")
+    # With the replacement named, b's link moves to it and a is gone; fresh is not touched.
+    before = (root / f"{fresh}.md").read_bytes()
+    gone = request("delete", a, fresh, {a: sha(root, a), b: sha(root, b)})
+    d = tool(s, "okfy_reorganize", **gone)
+    assert d["effect"] == "committed" and d["versions"][a] == "absent"
+    bundle = Bundle(root)
+    assert not bundle.get(a) and "/notes/fresh.md" in bundle.get(b).body
+    assert (root / f"{fresh}.md").read_bytes() == before
+    assert tool(s, "okfy_history", concept_id=a)["events"][-1]["action"] == "delete"
+    assert tool(s, "okfy_reorganize", **gone) == {**d, "replayed": True}
+
+
+def test_delete_without_backlinks_needs_no_replacement_and_keeps_the_retirement_checks(root):
+    s = build_server(root)
+    a, b = "notes/a", "notes/b"
+    # Once notes/a no longer links to it, notes/b can go with no destination, whatever its evidence says.
+    write = dict(concept_id=b, actor=ACTOR, evidence={"kind": "test-run", "ref": "synthetic:1"})
+    assert tool(s, "okfy_write", **write, expect_sha256=sha(root, b), content="Stale fact.")["effect"] == "committed"
+    assert tool(s, "okfy_write", concept_id=a, actor=ACTOR, expect_sha256=sha(root, a),
+                content="One.")["effect"] == "committed"
+    d = tool(s, "okfy_reorganize", **request("delete", b, None, {b: sha(root, b)}))
+    assert d["effect"] == "committed" and not Bundle(root).get(b), d
+    # An open proposal on a page keeps it, as for move and merge.
+    assert tool(s, "okfy_propose", target_id=a, action="update", content=seed_text(),
+                note="Pending", actor=ACTOR)["persisted"]
+    assert "open proposal" in tool(s, "okfy_reorganize", **request("delete", a, None, {a: sha(root, a)}))["message"]
+    # Only delete may leave out the destination.
+    assert "only delete" in tool(s, "okfy_reorganize", **request("move", a, None, {a: sha(root, a)}))["message"]

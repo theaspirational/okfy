@@ -455,11 +455,13 @@ def reorganize(bundle, *, action, source, destination, bases, actor, operation_i
         policy = checked_direct_policy(bundle)
         if not isinstance(policy, PathPolicy):
             refuse("operator must configure direct.prefixes")
-        if action not in ("move", "split", "merge") or source == destination:
-            refuse("choose move, split or merge between distinct ordinary ids")
+        if action not in ("move", "split", "merge", "delete") or source == destination:
+            refuse("choose move, split, merge or delete between distinct ordinary ids")
+        if destination is None and action != "delete":
+            refuse("only delete may leave out the destination")
         if (extract is not None) != (action == "split"):
             refuse("only split takes (and requires) an exact extract")
-        for cid in {source, destination, *bases}:
+        for cid in {source, destination, *bases} - {None}:
             ordinary_path(bundle, policy, cid)
         op = Operation(bundle, policy, operation_id, dict(action=action, source=source,
                        destination=destination, bases=bases, extract=extract, actor=actor))
@@ -479,15 +481,16 @@ def reorganize(bundle, *, action, source, destination, bases, actor, operation_i
                 unreadable.append(cid)
         if unreadable:
             refuse(f"incomplete active concept scan: {sorted(unreadable)}")
-        if source not in docs or (destination in docs) != (action == "merge"):
-            refuse("source must exist; destination must exist only for merge")
+        if source not in docs or (destination is not None and
+                                  (destination in docs) != (action in ("merge", "delete"))):
+            refuse("source must exist; destination must exist only for merge or delete")
         raw, sm, sb = docs[source]
         if not sb.strip():
             refuse("source must have content")
         if action != "split":
             _check_retirement(bundle, docs, source)
         basic = {"type", "title", "description", "generated", "okf_id", "evidence", "sources"}
-        if action != "move" and set(sm) - basic:
+        if action in ("split", "merge") and set(sm) - basic:
             refuse("split/merge cannot redistribute source metadata without loss")
         planned = {}
 
@@ -505,7 +508,18 @@ def reorganize(bundle, *, action, source, destination, bases, actor, operation_i
         def links(body, old, new):
             return _links(bundle, body, old, new, source, destination, action)
 
-        if action == "split":
+        if action == "delete":
+            # The page goes; nothing of it is carried anywhere. Links to it point at the page that
+            # replaces it (destination, already written), or, with none named, refuse the delete.
+            planned[source] = (raw, None)
+            if destination is None:
+                for cid, (_, _, body) in docs.items():
+                    if cid != source and any(
+                            not is_external(m[1]) and resolve_link(bundle, bundle.root / f"{cid}.md", m[1]) == source
+                            for m in LINK_RE.finditer(body)):
+                        refuse(f"{cid} links to {source}; remove the link first or name the page "
+                               "that replaces it as destination")
+        elif action == "split":
             if not extract.strip() or sb.count(extract) != 1:
                 refuse("extract must be a nonempty unique passage from the source")
             left, right = sb.split(extract)
@@ -545,7 +559,7 @@ def reorganize(bundle, *, action, source, destination, bases, actor, operation_i
                     refuse(f"backlink {cid} also needs its shown base, or remove the link first")
                 put(cid, meta, rewritten)
         if set(bases) != set(planned):
-            refuse("bases must name exactly source, destination and rewritten backlinks")
+            refuse("bases must name exactly source, destination (not for delete) and rewritten backlinks")
         for cid, (before, after) in planned.items():
             p._refuse_base_moved(cid, bases[cid], digest(before))
         return {**op.apply(action, actor, planned), "replayed": False}

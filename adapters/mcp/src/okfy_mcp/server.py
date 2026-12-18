@@ -535,15 +535,21 @@ def build_server(path: Path, journal: Path | None = None,
 
     if by_path:
         @mcp.tool()
-        def okfy_reorganize(action: str, source: str, destination: str, bases: dict[str, str],
-                            operation_id: str, actor: str | None = None,
-                            extract: str | None = None) -> dict:
+        def okfy_reorganize(action: str, source: str, bases: dict[str, str],
+                            operation_id: str, destination: str | None = None,
+                            actor: str | None = None, extract: str | None = None) -> dict:
             """Move a page intact, split a unique blank-line-delimited passage into a
-            new page, or merge by appending the source body into an existing page.
-            action=move|split|merge. Only split takes extract. bases must map both
-            ids and every rewritten ordinary backlink id to its shown sha256
-            (absent for a new destination). No arbitrary deletion, protected
-            backlink edits, or packaged-index refresh. Returns effect, operation_id,
+            new page, merge by appending the source body into an existing page, or
+            delete a page. action=move|split|merge|delete. Only split takes extract.
+            delete removes source; destination, if given, is the existing page that
+            replaces it, and links to source are rewritten to it (destination itself
+            is not changed and is not in bases); with no destination, a page that
+            still links to source refuses the delete. delete has the same retirement
+            checks as move and merge (supersession, evidence, lexicon, purpose
+            suite, open proposals). bases must map source, a changed destination
+            and every rewritten ordinary backlink id to its shown sha256 (absent
+            for a new destination). No protected backlink edits or packaged-index
+            refresh. Returns effect, operation_id,
             commit, bases, versions (absent for retired ids), replayed on success.
             A preflight error changes nothing. On uncertain outcome do not issue a
             new UUID or rebase. Follow the inspection guidance."""

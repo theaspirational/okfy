@@ -5,6 +5,15 @@ their history is not something this file can verify.
 
 ## Unreleased
 
+### okfy_query: each hit says how big its page is and when it was last checked
+
+In bundle mode every `okfy_query` hit now carries `bytes`, the size of its concept file, and
+`verified_at` / `expires` when the page's frontmatter sets them (as UTC timestamps where they
+parse as a date or time, else as written). A reader such as a memory review can tell a long
+or stale page before opening it. The values are read from the page, not the index, so the
+retrieval fingerprint and recorded evals are unchanged; a page that cannot be read adds
+nothing. Workspace results are unchanged.
+
 ### `okfy migrate seed-uid`: a bundle made from a shared seed gets its own uid
 
 An installer that unpacks one pinned seed commit for every install had no way to give each

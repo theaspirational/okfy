@@ -151,3 +151,29 @@ def test_mcp_handler_passes_filters_through(root):
     assert out["results"] == [] and out["empty_reason"] == "filtered-out"
     refused = handlers.safe_call(handlers.h_query, t, "garden", period_from="soon")
     assert refused["error"] == "E_QUERY_PERIOD"
+
+
+def test_hits_carry_size_and_verification(root):
+    page = root / "notes/garden.md"
+    meta, body = frontmatter.parse(page.read_text(encoding="utf-8"))
+    meta["verified_at"] = "2026-12-16"
+    meta["expires"] = "2027-03-01T00:00:00+02:00"
+    page.write_text(frontmatter.serialize(meta, body), encoding="utf-8")
+    out = query(Bundle(root), "garden")
+    hit = next(h for h in out["results"] if h["id"] == "notes/garden")
+    assert hit["bytes"] == page.stat().st_size
+    assert hit["verified_at"] == "2026-12-16T00:00:00Z"
+    assert hit["expires"] == "2027-02-28T22:00:00Z"
+    entry = next(h for h in out["results"] if h["id"] == GAP)
+    assert entry["bytes"] > 0
+    assert "verified_at" not in entry and "expires" not in entry
+
+
+def test_hit_facts_leave_unparsable_values_as_written(root):
+    page = root / "notes/garden.md"
+    meta, body = frontmatter.parse(page.read_text(encoding="utf-8"))
+    meta["expires"] = "when the beds are dug"
+    page.write_text(frontmatter.serialize(meta, body), encoding="utf-8")
+    hit = next(h for h in query(Bundle(root), "garden")["results"]
+               if h["id"] == "notes/garden")
+    assert hit["expires"] == "when the beds are dug"

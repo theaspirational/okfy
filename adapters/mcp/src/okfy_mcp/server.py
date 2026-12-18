@@ -193,7 +193,13 @@ def build_server(path: Path, journal: Path | None = None,
         "period" (oldest period_start first) or "period_desc" (newest
         first); hits with no period go last. A hit with a period carries
         period_start / period_end. A date that does not parse, or another
-        sort, is refused with E_QUERY_PERIOD. A workspace ignores all four."""
+        sort, is refused with E_QUERY_PERIOD. A workspace ignores all four.
+
+        Page facts (bundle mode only): every hit carries bytes, the size of
+        its concept file, and verified_at / expires when the page's
+        frontmatter sets them (as UTC timestamps where they parse as a date
+        or time, else as written), so a reader can tell a long or stale page
+        before opening it."""
         out = handlers.safe_call(handlers.h_query, target, text, type_=type,
                                  tag=tag, n=n, expand=expand,
                                  include_stale=include_stale,

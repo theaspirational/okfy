@@ -60,6 +60,34 @@ def _overlaps(c: dict, lo: str | None, hi: str | None) -> bool:
     return (lo is None or end >= lo) and (hi is None or start <= hi)
 
 
+# Frontmatter fields a hit repeats from its page when the page sets them: when
+# a fact was last checked and when it stops holding.
+PAGE_FACT_FIELDS = ("verified_at", "expires")
+
+
+def page_facts(bundle: Bundle, hit: dict) -> dict:
+    """Adds to a hit what a reader weighs before opening the page: `bytes`, the
+    size of the concept file, and `verified_at` / `expires` when its
+    frontmatter sets them (as RFC3339 UTC where they parse as a date or time,
+    else as written). Read from the page, not the index: adding them there
+    would move the retrieval fingerprint every recorded eval is pinned to.
+    A page that cannot be read adds nothing."""
+    try:
+        c = bundle.get(hit["id"])
+        size = c.path.stat().st_size if c is not None else None
+    except Exception:  # unreadable or unparsable page: the hit stays as it was
+        return hit
+    if c is None:
+        return hit
+    hit["bytes"] = size
+    for f in PAGE_FACT_FIELDS:
+        v = c.meta.get(f)
+        if v is None or v == "":
+            continue
+        hit[f] = period_value(v) or str(v)
+    return hit
+
+
 def filter_pool(idx: dict, type_: str | None = None, tag: str | None = None,
                 include_meta: bool = False, include_stale: bool = True, *,
                 exclude_type: str | list[str] | tuple[str, ...] | None = None,
@@ -149,6 +177,8 @@ def query(bundle: Bundle, text: str, type_: str | None = None, tag: str | None =
                        period_to=period_to)
     eff = lexicon.expand(lexicon.load_rows(bundle) if expand else [], text)
     hits = search_pool(pool, eff["pins"], eff["expanded_query"], n, raw=text)
+    for h in hits:
+        page_facts(bundle, h)
     return {"results": sort_hits(hits, sort),
             "expanded_query": eff["expanded_query"], "notes": eff["notes"]}
 

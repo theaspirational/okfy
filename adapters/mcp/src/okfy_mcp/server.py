@@ -519,7 +519,7 @@ def build_server(path: Path, journal: Path | None = None,
         of a committed direct write; not supported for proposals or legacy writes.
         effect is committed, no-op, or uncertain on indeterminate persistence.
         An optional write_origin says why a direct write was made, for the commit subject:
-        {kind: "memory-review", trigger: early|cache-ttl|context-full|gap|manual|proactive|unknown,
+        {kind: "memory-review", trigger: early|cache-ttl|quiet|context-full|gap|manual|proactive|unknown,
         gap: N (only with trigger gap), seq: [first, last] (optional)}. It is part of
         the request an operation_id is bound to; not supported for proposals or legacy writes.
         A direct write cannot change the concept's type or its verified / generated / stale

@@ -87,6 +87,7 @@ def untouched(root, head):
 @pytest.mark.parametrize("origin, prefix, seq", [
     ({"kind": "memory-review", "trigger": "early", "seq": [12, 480]}, "memory(early)", "12-480"),
     ({"kind": "memory-review", "trigger": "cache-ttl", "seq": [1451, 1610]}, "memory(cache-ttl)", "1451-1610"),
+    ({"kind": "memory-review", "trigger": "quiet", "seq": [1611, 1700]}, "memory(quiet)", "1611-1700"),
     ({"kind": "memory-review", "trigger": "context-full", "seq": [0, 0]}, "memory(context-full)", "0-0"),
     ({"kind": "memory-review", "trigger": "gap", "gap": 3, "seq": [980, 1199]}, "memory(gap #3)", "980-1199"),
     ({"kind": "memory-review", "trigger": "gap", "gap": 0}, "memory(gap #0)", ""),

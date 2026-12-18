@@ -95,7 +95,7 @@ def digest(data):
 
 # Why a memory review that writes was started. The caller states it as a fact of its own; this list is
 # closed here, so a commit subject never carries a word this module did not choose.
-REVIEW_TRIGGERS = ("early", "cache-ttl", "context-full", "gap", "manual", "proactive", "unknown")
+REVIEW_TRIGGERS = ("early", "cache-ttl", "quiet", "context-full", "gap", "manual", "proactive", "unknown")
 REVIEW_SEQ_TRAILER = "Okfy-Review-Seq"
 _ORIGIN_SHAPE = ('write_origin is {"kind": "memory-review", "trigger": one of ' + ", ".join(REVIEW_TRIGGERS)
                  + '}, with "gap" (a whole number) exactly when the trigger is gap, and optionally '

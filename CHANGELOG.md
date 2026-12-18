@@ -5,6 +5,13 @@ their history is not something this file can verify.
 
 ## Unreleased
 
+### `write_origin` takes the trigger `quiet`
+
+A memory review may now say it was started as the quiet idle start: `{kind: "memory-review",
+trigger: "quiet"}` gives the commit subject `memory(quiet): ...`. The other triggers and the
+refusal of any word outside the list are unchanged. The trigger list in `okfy_write`'s
+description names it, which is how a caller can tell that this OKFy takes it.
+
 ### okfy_query: each hit says how big its page is and when it was last checked
 
 In bundle mode every `okfy_query` hit now carries `bytes`, the size of its concept file, and

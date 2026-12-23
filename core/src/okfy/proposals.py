@@ -6,6 +6,7 @@ hook defers to."""
 import contextlib
 import datetime
 import fcntl
+import functools
 import hashlib
 import json
 import os
@@ -191,7 +192,7 @@ def query_hash(q: str) -> str:
 
 
 @contextlib.contextmanager
-def review_lock(bundle: Bundle, *, direct=False, wait=True):
+def review_lock(bundle: Bundle, *, direct=False, wait=True, guard=True):
     """One accept or reject at a time per bundle. The base check and the write
     must be one step: checked apart, two accepts from the same base can both
     pass the check and the second still erases the first.
@@ -202,12 +203,15 @@ def review_lock(bundle: Bundle, *, direct=False, wait=True):
     Yields the open lock file. Released by CLOSING it, never by LOCK_UN: a
     child process given this descriptor (`okfy.publication`) then keeps the
     lock until it exits too, even when this process is killed first.
-    `wait=False` raises BlockingIOError instead of waiting."""
+    `wait=False` raises BlockingIOError instead of waiting. `guard=False` skips
+    the `direct` policy, for `one_writer`'s verbs: they never needed a valid
+    one, and `refine` is how an owner repairs a broken one."""
     from okfy.index import index_path
     lock = index_path(bundle).parent / "review.lock"
     # A broken type-only lane can still be reviewed, but a direct operation
     # must refuse it before even opening the lock file.
-    policy = checked_direct_policy(bundle) if direct else review_path_policy(bundle)
+    policy = (None if not guard else checked_direct_policy(bundle) if direct
+              else review_path_policy(bundle))
     if isinstance(policy, PathPolicy):
         from okfy.evolution import regular_path
         regular_path(bundle, lock)
@@ -262,6 +266,29 @@ def _refuse_if_ledger_rewritten(bundle: Bundle, *relpaths: str) -> None:
                 f"{relpath}'s append-only contract is already broken — in "
                 "the index, the working tree, or both — refused before "
                 "anything is written or committed"))
+
+
+def one_writer(verb):
+    """For a verb that ends in `_commit` and is not a review or direct write:
+    hold `review_lock` from before its first read to its commit, and make the
+    memory ledger's entry check (point 1 of `_refuse_if_ledger_rewritten`).
+
+    Such a commit ships the WHOLE index. Between the refs and the files of a
+    publication (`okfy.publication`) that index is still the old one: the lock
+    keeps a verb out of a healthy publication's gap, the check out of the one a
+    killed writer left. Do not call a wrapped verb with the lock held; it is
+    not reentrant.
+
+    Without a repository of its own a bundle is never committed or published,
+    and a Workspace holds no memory ledger; both are left alone."""
+    @functools.wraps(verb)
+    def locked(bundle, *args, **kw):
+        if not isinstance(bundle, Bundle) or not (bundle.root / ".git").exists():
+            return verb(bundle, *args, **kw)
+        with review_lock(bundle, guard=False):
+            _refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE)
+            return verb(bundle, *args, **kw)
+    return locked
 
 
 def _refuse_unreadable_ledger(bundle: Bundle, what: str) -> None:
@@ -512,9 +539,10 @@ def _commit(bundle: Bundle, paths: list[str], message: str,
     `accept`, `reject`, `dismiss`, `refine` and `ledger.add_row` call this
     function and only this function to reach git. Before any of its OWN git
     calls, it re-checks (`_refuse_if_ledger_rewritten` — a deliberate
-    BACKSTOP, not a redundant re-check; see its docstring) every append-only
-    ledger file this call is about to touch, and refuses outright if any is
-    `rewritten`. Refusing here, before any `git add`, means no partial
+    BACKSTOP, not a redundant re-check; see its docstring) the memory ledger,
+    whatever `paths` names, and the extraction ledger when this call is about
+    to touch it, and refuses outright if either is `rewritten`. Refusing
+    here, before any `git add`, means no partial
     commit ever happens: `git commit` with no pathspec commits the WHOLE
     index, so this must run before staging, not merely before committing —
     a rewrite staged by something else ahead of this call would otherwise
@@ -532,8 +560,7 @@ def _commit(bundle: Bundle, paths: list[str], message: str,
             raise ValueError("memory mutations require a standalone repository")
         return
     from okfy.ledger import LEDGER
-    _refuse_if_ledger_rewritten(
-        bundle, *(relpath for relpath in (memory.MEMORY_FILE, LEDGER) if relpath in paths))
+    _refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE, *([LEDGER] if LEDGER in paths else []))
     for p in paths:
         run_git(bundle.root, "add", "-A", "--", p,
                check=scoped, capture_output=True)
@@ -2169,6 +2196,7 @@ def _reject(bundle: Bundle, proposal_id: str, reason: str = "", *,
             f"review: reject {proposal_id}", actor=owner)
 
 
+@one_writer
 def dismiss(bundle: Bundle, concept_id: str, reason: str) -> None:
     """Owner disposition (v0.26 audit A3): "I reviewed the rejected proposal
     against this concept, and I have decided the SOURCE CHANGE itself needs
@@ -2201,11 +2229,6 @@ def dismiss(bundle: Bundle, concept_id: str, reason: str) -> None:
             f"meta/memory.jsonl row is {seen}, not a standing reject — "
             "dismiss only clears an UNRESOLVED rejection "
             "(okfy.update.unresolved_rejections)")
-    # v0.26 audit A5: checked at entry, before `memory.record` appends the
-    # `dismiss` row — see `_accept`'s matching comment and
-    # `_refuse_if_ledger_rewritten`'s docstring. `_commit` below still
-    # re-checks as the backstop.
-    _refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE)
     owner = owner_actor(bundle)
     memory.record(bundle, "dismiss", actor=owner, proposal=None,
                   target=concept_id, action=latest["action"],
@@ -2214,6 +2237,7 @@ def dismiss(bundle: Bundle, concept_id: str, reason: str) -> None:
     _commit(bundle, ["log.md", memory.MEMORY_FILE], f"dismiss: {concept_id}", actor=owner)
 
 
+@one_writer
 def refine(bundle: Bundle, concept_id: str, text: str, message: str = "") -> None:
     """Owner-directed direct edit (ADR-0007 channel 1). Validates and commits
     past the policy hook — this verb IS the sanctioned direct door.
@@ -2234,11 +2258,6 @@ def refine(bundle: Bundle, concept_id: str, text: str, message: str = "") -> Non
                 f"refined text changes {key} ({existing.meta.get(key)!r} -> "
                 f"{meta.get(key)!r}) — an id is never recomputed; keep the "
                 f"{key} line as it is")
-    # v0.26 audit A5: checked at entry, before the concept file is written
-    # or `memory.record` appends the `accept`/owner-refine row — see
-    # `_accept`'s matching comment and `_refuse_if_ledger_rewritten`'s
-    # docstring. `_commit` below still re-checks as the backstop.
-    _refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE)
     existing.path.write_text(text, encoding="utf-8")
     memory.record(bundle, "accept", actor=owner_actor(bundle), proposal=None,
                   target=concept_id, action="update", content_sha256=content_sha256(body),
@@ -2638,6 +2657,7 @@ def _rewrite_meta(bundle: Bundle, concept: Concept, meta: dict, message: str) ->
     _commit(bundle, [f"{concept.id}.md", "log.md"], message)
 
 
+@one_writer
 def set_stale(bundle: Bundle, concept_id: str, reason: str) -> None:
     """Reviewed staleness (ADR-0013): 'do not trust this as current'. Set only
     by an owner decision — automation merely reports Concepts as *affected*."""
@@ -2653,6 +2673,7 @@ def set_stale(bundle: Bundle, concept_id: str, reason: str) -> None:
     _rewrite_meta(bundle, c, meta, f"stale: {concept_id} — {reason}")
 
 
+@one_writer
 def clear_stale(bundle: Bundle, concept_id: str) -> None:
     c = bundle.get(concept_id)
     if c is None:

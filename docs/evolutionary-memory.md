@@ -207,10 +207,14 @@ commit, every operand's parent/result blob and the complete changed path set.
 intact first-parent history. Touched concept bytes (including absence) must
 match HEAD; the index must be clean. Direct writes, reorganize, proposal
 filing (including checked fallback and batch), and review accept/reject
-cooperate on one advisory lock per bundle. Owner `refine` and `dismiss`
-do **not** take that lock, and their commits can include the whole index.
-Do not overlap them or other operator maintenance with these writes. Readers
-also take no review lock: listing/show can observe intermediate file states.
+cooperate on one advisory lock per bundle. In a bundle with its own repository
+so do the other verbs that commit: `refine`, `dismiss`, `stale`, `ledger add`,
+`dissent add`/`waive`, `eval run`/`verdict` and `migrate ids`. Their commits
+include the whole index, so they also refuse (`E_LEDGER_REWRITTEN`, nothing
+written) while `meta/memory.jsonl` lacks its committed prefix. `package`, `log`
+and `migrate seed-uid` do not take the lock; do not overlap them or other
+operator maintenance with these writes. Readers also take no review lock:
+listing/show can observe intermediate file states.
 There is no crash-atomic filesystem transaction. On write failure the
 instrument attempts path-scoped rollback only at unchanged HEAD. A crash,
 failed rollback, manual/concurrent shell edits, Git filters/hooks, history
@@ -238,7 +242,12 @@ and every check above still run on the live bundle. Then:
 2. `host.record(intent)` stores the intent. Nothing live has changed up to here.
 3. One ref transaction moves the branch from old to new **and** the epoch ref from its old value.
 4. Pages, `log.md` and the index go forward, `meta/memory.jsonl` last. While that is pending,
-   direct writes and review decisions refuse, because the ledger lacks its committed prefix.
+   direct writes, review decisions and every other OKFy verb that commits refuse, because the
+   ledger lacks its committed prefix. Run `recover`, not the repair that refusal suggests.
+
+A publication is refused, before the clone and again right before the refs, while a merge is in
+progress (unmerged entries or `MERGE_HEAD`): the index could not follow, and the merge commit
+would put the old pages back.
 
 **The host.** One object per attempt, for example:
 
@@ -281,7 +290,9 @@ and is not a log. Do not delete or restore `refs/okfy/epoch` by hand.
 
 **What a refresh touches.** A page or index entry moves only if it is exactly the old version;
 the new version is left as it is. Anything else is a draft or a staged edit: it is kept and
-reported as `diverged`. `superseded` means a later commit changed that page. Bytes added at the
+reported as `diverged`. `superseded` means a later commit changed that page. `lost`, for
+`meta/memory.jsonl` only, means a later commit dropped published receipts; the settlement is then
+`diverged`, never `settled`, and `recover` does not put them back. Bytes added at the
 end of `meta/memory.jsonl` or `log.md` are kept after the published text; an insertion in the
 middle of `log.md` is `diverged`. Queue files in `proposals/` are never touched.
 
@@ -289,12 +300,34 @@ middle of `log.md` is `diverged`. Queue files in `proposals/` are never touched.
 branch was switched, a leftover `*.lock` from a killed git, an unreadable or missing epoch chain.
 OKFy removes no lock and completes no half-moved pair of refs.
 
+**Limits on availability.** These hold a healthy bundle too, on purpose: proof is a receipt on the
+branch's **first-parent** history, and a commit that is only reachable is not that proof.
+
+* *Reset.* After `git reset` to before the last published commit, status is `uncertain` and every
+  later host write is refused as `mixed refs`. To undo a memory write, write the earlier text
+  again. A reset, and a `git revert` of the whole commit, also take its ledger rows away.
+* *Second parent.* The same happens when the branch is fast-forwarded to a merge that has the
+  published commit as its second parent, as after a pull request merge. Merge the other line
+  into this branch instead.
+* *Way back.* Both end when the branch has the commit on its first-parent line again: move it back
+  to that commit, or redo the merge from there. Commits made in between must be carried over by
+  the owner. Writes without a host still work meanwhile. If the line cannot be restored, this
+  version has no way to resume host writes in that repository.
+* *Pruned objects.* No ref names an unpublished commit or an earlier epoch, so `git gc` removes
+  them after its grace period (two weeks by default; `git prune --expire=now` at once). An intent
+  whose commit is gone stays `uncertain` for good, even if it was fenced; so does an attempt whose
+  epoch chain is gone. Recover soon and store the outcome. The same request may be sent again with
+  the same `operation_id` and a new attempt: at most one of them publishes.
+* *Hooks.* A process that a ref or index hook leaves in the background inherits the review lock.
+  Until it exits, status and recover are `uncertain` and every verb that takes the lock waits.
+
 **External editors are not locked out.** OKFy compares a file and then replaces it by rename. An
-editor, or `okfy refine`/`dismiss`, that saves in the moment between loses that save. An editor
+editor, or `okfy log`/`package`, that saves in the moment between loses that save. An editor
 that still has the old text open can also write it back over the new version later; status then
 shows `diverged`, or `old` if the bytes are exactly the old ones, and a `recover` in that last case
-replaces them. Close or reload open pages, and do not commit the whole index while a settlement
-is pending: it would commit the old pages back.
+replaces them. Close or reload open pages, and do not run `git commit` or start a merge by hand
+while a write is running or its settlement is pending: OKFy's verbs refuse then, plain git does
+not, and it would commit the old pages and ledger back.
 
 **Differences from a commit in place.** Hooks run for the ref transaction in the live repository,
 but commit hooks (such as `post-commit`) do not: the commit is made in the clone with hooks off.

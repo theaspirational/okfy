@@ -24,6 +24,7 @@ import fcntl
 import json
 import os
 import re
+import subprocess
 import tempfile
 from pathlib import Path
 from typing import Protocol
@@ -141,7 +142,8 @@ def _position(bundle, op, intent):
     fenced = _epoch_oid(bundle, intent, "not-published")
     while tip.strip("0"):
         if tip == intent["epoch"]["new"]:
-            raise Held("mixed refs: the epoch says published, the branch lacks the commit")
+            raise Held("mixed refs: the epoch says published, the branch's first-parent history "
+                       "lacks the commit")
         if tip == fenced:
             return "not-published"
         tip = _read_epoch(bundle, tip)["epoch"]
@@ -176,8 +178,11 @@ def _index_entry(bundle, rel):
 
 def _file_plan(bundle, intent, rel, main):
     """(state, bytes to write). `old` is the exact preimage and may go forward; `new` already
-    did; `superseded` means later history changed the page; `diverged` belongs to someone else."""
+    did; `superseded` means later history changed the page; `diverged` belongs to someone else;
+    `lost` means a later commit dropped published ledger rows, which no refresh can bring back."""
     target = blob(bundle, main, rel)
+    if rel == memory.MEMORY_FILE and not (target or b"").startswith(blob(bundle, intent["new"], rel)):
+        return "lost", None
     record = {memory.MEMORY_FILE: "memory", LOG: "log"}.get(rel)
     if record is None and target != blob(bundle, intent["new"], rel):
         return "superseded", None
@@ -216,7 +221,7 @@ def _settlement(bundle, op, intent):
     files = {rel: _file_plan(bundle, intent, rel, main)[0] for rel in _paths(op)}
     index = {rel: _index_state(bundle, intent, rel, main) for rel in _paths(op)}
     seen = {*files.values(), *index.values()}
-    return {"settlement": "pending" if "old" in seen else "diverged" if "diverged" in seen
+    return {"settlement": "pending" if "old" in seen else "diverged" if seen & {"diverged", "lost"}
             else "settled", "files": files, "index": index}
 
 
@@ -366,10 +371,18 @@ def _apply_isolated(op, scratch, ref, action, actor, changes, note, observed):
         return result
 
 
+def _refuse_merge(bundle):
+    """git refreshes no unmerged index, so the files could not follow the refs, and the owner's
+    merge commit would then put the old pages and ledger back."""
+    if git(bundle, "ls-files", "-u", "-z") or os.path.lexists(bundle.root / ".git/MERGE_HEAD"):
+        refuse("a merge is in progress; the owner must finish or abort it")
+
+
 def _check_live(op, ref, new):
     """The last look before the refs: the commit carries the live bytes it was made from, and the
     live operands, their index entries and the ledger are still those (or have later proposals)."""
     b, ledger = op.bundle, memory.MEMORY_FILE
+    _refuse_merge(b)
     p._refuse_if_ledger_rewritten(b, ledger)
     now = Operation(b, op.policy, op.id, op.document)
     if now.result:
@@ -394,6 +407,7 @@ def publish(op, host, lock, action, actor, changes, note="", observed=None):
     b, attempt = op.bundle, host.attempt
     if not isinstance(attempt, str) or not UUID_RE.fullmatch(attempt):
         refuse("host.attempt must be a lowercase hyphenated UUID")
+    _refuse_merge(b)
     p._refuse_if_ledger_rewritten(b, memory.MEMORY_FILE)
     p._refuse_unreadable_ledger(b, "a memory mutation")
     ref, epoch = _branch(b), _ref(b, EPOCH)
@@ -407,7 +421,8 @@ def publish(op, host, lock, action, actor, changes, note="", observed=None):
             return op.result
         if last["outcome"] == "published" and last["commit"] not in git(
                 b, "rev-list", "--first-parent", op.parent).decode("ascii").split():
-            op.result = op.uncertain("mixed refs: the epoch names a commit the branch lacks")
+            op.result = op.uncertain("mixed refs: the epoch names a commit the branch's first-parent "
+                                     "history lacks")
             return op.result
     try:
         result = _apply_isolated(op, host.scratch, ref, action, actor, changes, note, observed)
@@ -465,7 +480,8 @@ def _plan(intent, evidence):
 
 
 def _bind(bundle, intent, request):
-    """The operation this intent and request describe, after checking that they agree."""
+    """The operation this intent and request describe, after checking that they agree. Its `result`
+    is the held answer when git can no longer read the commit that check needs."""
     try:
         oids = [intent["old"], intent["new"], *intent["epoch"].values()]
         ok = (intent["version"] == 1 and set(intent) == {*_FIXED, "plan", "phase", "outcome"}
@@ -478,8 +494,20 @@ def _bind(bundle, intent, request):
     op = Operation(bundle, checked_direct_policy(bundle), intent["operation_id"], request, probe=False)
     if op.request != intent["request"]:
         refuse("the request is not the one this intent was made for")
-    if _plan(intent, op.verify(intent["new"])) != intent["plan"] \
-            or _epoch_oid(bundle, intent, "published") != intent["epoch"]["new"]:
+    if _epoch_oid(bundle, intent, "published") != intent["epoch"]["new"]:
+        refuse("the intent does not match its commit")
+    try:
+        evidence = op.verify(intent["new"])
+    except ValueError as exc:
+        if not isinstance(exc.__cause__, (OSError, subprocess.CalledProcessError)):
+            raise           # read, and it says something else
+        # No ref names an unpublished commit, so git may prune it.
+        op.result = {**_held(op, intent, "git cannot read the intent's commit (pruned?), so the "
+                                         "intent cannot be checked"),
+                     "way_out": "keep the intent. The same request may be sent again with the SAME "
+                                "operation_id and a new attempt: at most one of them publishes"}
+        return op
+    if _plan(intent, evidence) != intent["plan"]:
         refuse("the intent does not match its commit")
     return op
 
@@ -491,6 +519,8 @@ def status(bundle, intent, request):
     published) or `uncertain`. `request` is what `evolution.write_request` or
     `reorganize_request` returns for the original arguments."""
     op = _bind(bundle, intent, request)
+    if op.result:
+        return op.result
     try:
         fd = os.open(index_path(bundle).parent / "review.lock", os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -521,7 +551,7 @@ def recover(bundle, intent, request, host=None):
     op = _bind(bundle, intent, request)
     try:
         with p.review_lock(bundle, direct=True, wait=False) as lock:
-            out = _resolve(bundle, lock, op, intent)
+            out = op.result or _resolve(bundle, lock, op, intent)
     except BlockingIOError:
         out = _held(op, intent, "a writer, or a git child that outlived one, still holds the review lock")
     return _record(host, out) if host is not None else out

@@ -24,7 +24,7 @@ def cmd_init(a) -> int:
 def cmd_migrate(a) -> int:
     """`migrate ids`: backfill bundle_uid/okf_id. Commits past the policy hook
     like `okfy stale` does — adding an id is not a content edit to review."""
-    from okfy.proposals import _commit
+    from okfy.proposals import _commit, one_writer
     b = Bundle(a.bundle)
     if a.mcmd == "seed-uid":
         # One line, for an installer that reads it. Exit 2: refused, nothing
@@ -36,15 +36,19 @@ def cmd_migrate(a) -> int:
             return 3
         print(json.dumps(out, separators=(",", ":")))
         return 0
-    out = migrate_ids(b)
-    paths = ([f"{c}.md" for c in out["okf_id"]]
-             + (["meta/purpose.md"] if out["bundle_uid"] else []))
-    if paths:
-        msg = f"migrate ids: {len(out['okf_id'])} page(s)" + (
-            ", bundle_uid" if out["bundle_uid"] else "")
-        append_log(b, msg)
-        _commit(b, paths + ["log.md"], msg)
-    _print(out)
+
+    @one_writer
+    def backfill(b):
+        out = migrate_ids(b)
+        paths = ([f"{c}.md" for c in out["okf_id"]]
+                 + (["meta/purpose.md"] if out["bundle_uid"] else []))
+        if paths:
+            msg = f"migrate ids: {len(out['okf_id'])} page(s)" + (
+                ", bundle_uid" if out["bundle_uid"] else "")
+            append_log(b, msg)
+            _commit(b, paths + ["log.md"], msg)
+        return out
+    _print(backfill(b))
     return 0
 
 

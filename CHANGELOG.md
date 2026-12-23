@@ -13,9 +13,18 @@ only then do the branch and the epoch ref `refs/okfy/epoch` move together; files
 forward. `publication.status` says what became of an attempt without changing anything, and
 `publication.recover` settles a published attempt or fences one that never moved the refs, so a
 late git child cannot publish it. Drafts, staged edits, proposals and later ledger rows are kept;
-mixed refs and other unclear states are held. Without `host` nothing changes, and the MCP tools
-do not pass one yet. `scripts/publication-harness.py` interrupts real writers to check this. See
-[evolutionary memory](docs/evolutionary-memory.md#publishing-by-git-refs-host).
+mixed refs and other unclear states are held. A publication is refused while a merge is in
+progress, and status says `diverged` when a later commit dropped its receipts. Without `host`
+direct writes are unchanged, and the MCP tools do not pass one yet.
+`scripts/publication-harness.py` interrupts real writers to check this. See [evolutionary memory](docs/evolutionary-memory.md#publishing-by-git-refs-host).
+
+### Every verb that commits waits its turn
+
+`refine`, `dismiss`, `stale`, `ledger add`, `dissent add`/`waive`, `eval run`/`verdict` and
+`migrate ids` commit the whole index. They now hold the bundle's review lock from their first read
+to the commit, and refuse with `E_LEDGER_REWRITTEN` before writing anything when
+`meta/memory.jsonl` lacks its committed prefix. Before, one that ran over an interrupted
+publication committed the old pages back and dropped its receipts.
 
 ### `okfy_reorganize` can delete a page
 

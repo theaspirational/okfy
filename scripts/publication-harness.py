@@ -10,7 +10,9 @@ stopped with SIGKILL while a real git hook holds the git child at a known point.
 patched, and no check removes a lock, ref or file to make a recovery succeed. The mixed-refs case
 needs strace to stop git between two renames; without it, it is reported as SKIP.
 """
+import argparse
 import contextlib
+import io
 import json
 import os
 import shutil
@@ -47,8 +49,10 @@ if os.environ.get("OKFY_HARNESS") != "1":
     with tempfile.TemporaryDirectory(prefix="okfy-publication-", dir=base) as made:
         sys.exit(subprocess.run([sys.executable, str(HERE), made], env=clean_env(made)).returncode)
 
-from okfy import evolution, frontmatter, memory, proposals, publication  # noqa: E402
+from okfy import (dissent, evaluation, evolution, frontmatter, ledger, memory, proposals,  # noqa: E402
+                  publication)
 from okfy.bundle import Bundle  # noqa: E402
+from okfy.commands.bundle import cmd_migrate  # noqa: E402
 from okfy.init import init_bundle  # noqa: E402
 
 
@@ -74,6 +78,9 @@ class FileHost:
         if self.mode == "file" and intent["phase"] == "intent":
             memory.record(Bundle(self.scratch.parent / "bundle"), "propose", actor=ACTOR, proposal="late",
                           target="charter", action="update", content_sha256="0" * 64)
+        if self.mode == "merge" and intent["phase"] == "intent":
+            subprocess.run(["git", "-C", str(self.scratch.parent / "bundle"), "merge", "-q", "side"],
+                           capture_output=True)
         if self.mode == "die":
             os.kill(os.getpid(), signal.SIGKILL)
 
@@ -530,10 +537,262 @@ def intent_is_bound(case):
         assert case.recover(attempt, call)["files"][LEDGER] == "diverged" and case.read(LEDGER) == cut
 
 
+def published_then_killed(case, call):
+    """The state both blockers start from: the refs have moved, no file has."""
+    with case.held_at("reference-transaction", on_refs("committed"), call) as (child, attempt, _):
+        kill(child)
+        case.release()
+        quiet(case, attempt, call)
+    assert case.status(attempt, call)["settlement"] == "pending"
+    return attempt
+
+
+def owner_verbs(case):
+    """Every public verb that ends in a commit of the whole index, with arguments that are valid."""
+    b, free = case.bundle, "notes/free"
+
+    def migrate():
+        with contextlib.redirect_stdout(io.StringIO()):
+            cmd_migrate(argparse.Namespace(bundle=case.root, mcmd="ids"))
+    return {
+        "ledger add": lambda: ledger.add_row(b, "r1", "s1", ["in"], "p1", ["out"], "ok"),
+        "dissent add": lambda: dissent.add_row(b, "r1", free, ["d1", "d2"], "claim", "anchor", "split"),
+        "dissent waive": lambda: dissent.waive(b, free, "fictional reason"),
+        "eval run": lambda: evaluation.eval_run(b),
+        "eval verdict": lambda: evaluation.eval_verdict(b, "latest", 0, "llm", "pass", "fits"),
+        "stale": lambda: proposals.set_stale(b, free, "fictional reason"),
+        "stale --clear": lambda: proposals.clear_stale(b, free),
+        "refine": lambda: proposals.refine(b, free, (case.root / f"{free}.md").read_text() + "\nMore.\n"),
+        "dismiss": lambda: proposals.dismiss(b, "charter", "no action"),
+        "migrate ids": migrate,
+    }
+
+
+def provision_owner_verbs(case):
+    """What the verbs above need to exist: a test query and a standing rejection."""
+    purpose = case.root / "meta/purpose.md"
+    meta, body = frontmatter.parse(purpose.read_text())
+    meta["test_queries"] = ["unrelated"]
+    purpose.write_text(frontmatter.serialize(meta, body))
+    case.git("commit", "-qm", "fictional test query", "--", "meta/purpose.md")
+
+
+def owner_verbs_during_settlement(case):
+    """A killed publication: each verb refuses and changes nothing. Settled: each works, and the
+    published pages and receipts stay. Once with a ledger never committed before, once with one."""
+    provision_owner_verbs(case)
+    verbs = owner_verbs(case)
+    failed = []
+
+    def all_refuse(attempt, call):
+        for name, verb in verbs.items():
+            before, main = case.snapshot(), case.rev()
+            try:
+                verb()
+                said = "committed"
+            except Exception as exc:
+                said = str(exc)
+            if "E_LEDGER_REWRITTEN" not in said or case.snapshot() != before or case.rev() != main:
+                failed.append(f"{name}: {said[:60]!r}")
+        # The backstop, for a caller that made no entry check. Nothing is staged.
+        before = case.snapshot()
+        (case.root / "meta/extra.json").write_text("{}")
+        try:
+            proposals._commit(case.bundle, ["meta/extra.json"], "fictional")
+            failed.append("_commit")
+        except ValueError as exc:
+            assert "E_LEDGER_REWRITTEN" in str(exc)
+        (case.root / "meta/extra.json").unlink()
+        assert not failed, failed
+        assert case.snapshot() == before
+        assert case.recover(attempt, call)["settlement"] == "settled"
+
+    call = case.split()
+    assert not case.git("ls-files", "--", LEDGER)
+    attempt = published_then_killed(case, call)
+    all_refuse(attempt, call)
+    assert case.git("ls-files", "--", LEDGER)
+    queued = next((case.root / "proposals").glob("*.md"))
+    proposals.reject(case.bundle, f"proposals/{queued.stem}", "fictional", as_actor="human:fixture")
+    second = dict(concept_id="notes/w", expect_sha256="absent", text="Second.", actor=ACTOR,
+                  operation_id=str(uuid.uuid4()))
+    all_refuse(published_then_killed(case, second), second)
+    for name, verb in verbs.items():
+        main = case.rev()
+        verb()
+        assert case.rev("HEAD^") == main, name
+        assert case.status(attempt, call)["settlement"] == "settled", name
+    assert case.read(f"{C}.md") == case.git("show", f"HEAD:{C}.md")
+    assert publication.recover(case.bundle, case.intent(attempt), case.request(call))["effect"] == "committed"
+
+
+def owner_verbs_wait_for_a_publication(case):
+    """A healthy writer between its refs and its files: a verb waits, then builds on the result."""
+    provision_owner_verbs(case)
+    for name in ("ledger add", "dissent add", "eval run", "stale", "refine", "migrate ids"):
+        call = dict(concept_id=f"notes/{name.replace(' ', '-')}", expect_sha256="absent", text=name,
+                    actor=ACTOR, operation_id=str(uuid.uuid4()))
+        with ThreadPoolExecutor(1) as pool:
+            with case.held_at("reference-transaction", on_refs("committed"), call) as (child, attempt, _):
+                main = case.rev()
+                done = pool.submit(owner_verbs(case)[name])
+                time.sleep(0.4)
+                early = done.done()
+                case.release()
+                out = json.loads(child.communicate(timeout=30)[0])
+            done.result(timeout=30)
+        assert not early, f"{name} did not wait"
+        assert out["settlement"] == "settled" and out["commit"] == main == case.rev("HEAD^"), (name, out)
+        assert case.status(attempt, call)["settlement"] == "settled", name
+
+
+def lost_receipts_are_reported(case):
+    """The owner commits the whole old index by hand over a pending publication, by plain git."""
+    call = case.move()
+    attempt = published_then_killed(case, call)
+    case.git("commit", "-qm", "owner, by hand")
+    assert LEDGER.encode() not in case.git("ls-tree", "-r", "--name-only", "HEAD")
+    main, tree = case.rev(), case.git("status", "--porcelain")
+    pages = {rel: case.read(rel) for rel in (f"{A}.md", f"{B}.md", LEDGER, "log.md")}
+    for out in (case.status(attempt, call), case.recover(attempt, call), case.status(attempt, call)):
+        assert (out["outcome"], out["settlement"]) == ("published", "diverged"), out
+        assert out["files"][LEDGER] == "lost" and out["files"][f"{A}.md"] == "superseded", out
+    assert case.intent(attempt)["phase"] == "diverged"
+    assert case.rev() == main and case.git("status", "--porcelain") == tree
+    assert all(case.read(rel) == data for rel, data in pages.items())
+
+
+def unresolved_merge_refuses(case):
+    """Unmerged entries, a merge resolved but not committed, and one that starts during record()."""
+    free = case.root / "notes/free.md"
+    text = free.read_text()
+    case.git("checkout", "-qb", "side")
+    free.write_text(text + "\nSide.\n")
+    case.git("commit", "-qm", "side", "--", "notes/free.md")
+    case.git("checkout", "-q", "main")
+    free.write_text(text + "\nMain.\n")
+    case.git("commit", "-qm", "main", "--", "notes/free.md")
+    call = case.split()
+
+    def refused():
+        before, refs = case.snapshot(), case.refs()
+        out, attempt = case.run(call)
+        assert "merge is in progress" in out.get("raised", ""), out
+        assert not out["applied"] and not any((case.base / "scratch").iterdir())
+        assert not (case.base / "host" / f"{attempt}.json").exists()
+        assert case.snapshot() == before and case.refs() == refs
+
+    case.git("merge", "-q", "side", check=False)
+    assert case.git("ls-files", "-u")
+    refused()
+    free.write_text(text + "\nBoth.\n")
+    case.git("add", "notes/free.md")
+    assert not case.git("ls-files", "-u")
+    refused()
+    case.git("merge", "--abort")
+    main, ledger_bytes = case.rev(), case.read(LEDGER)
+    out, attempt = case.run(call, "merge")
+    assert out["outcome"] == "not-published" and "merge is in progress" in out["message"], out
+    assert case.rev() == main and case.git("ls-files", "-u") and case.read(LEDGER) == ledger_bytes
+    free.write_text(text + "\nBoth.\n")
+    case.git("add", "notes/free.md")
+    case.git("commit", "-qm", "merged")
+    assert len(case.git("rev-list", "--parents", "-1", "HEAD").split()) == 3
+    out, _ = case.run(call)
+    assert out["effect"] == "committed" and out["settlement"] == "settled", out
+
+
+def pruned_attempt_is_held(case):
+    """git prunes the commit of an attempt that did not publish, before and after its fence."""
+    def held(attempt):
+        case.git("prune", "--expire=now")
+        assert not case.rev(case.intent(attempt)["new"] + "^{commit}")
+        before, refs = case.snapshot(), case.refs()
+        for out in (case.status(attempt, call), publication.recover(
+                case.bundle, case.intent(attempt), case.request(call))):
+            assert (out["effect"], out["outcome"]) == ("uncertain", "unknown"), out
+            assert "cannot read" in out["message"] and "SAME" in out["way_out"], out
+        assert case.snapshot() == before and case.refs() == refs
+        # What can still be checked is checked.
+        for changed, asked in ((case.intent(attempt), {**case.request(call), "actor": "other/1"}),
+                               ({**case.intent(attempt), "attempt": str(uuid.uuid4())}, case.request(call))):
+            try:
+                publication.status(case.bundle, changed, asked)
+            except ValueError:
+                continue
+            raise AssertionError("answered a request it cannot verify")
+
+    call = case.split()
+    _, unknown = case.run(call, "die")
+    held(unknown)
+    _, fenced = case.run(call, "die")
+    assert case.recover(fenced, call)["outcome"] == "not-published"
+    held(fenced)
+    # The advice given: same request and operation_id, new attempt. It lands once.
+    out, _ = case.run(call)
+    assert out["effect"] == "committed" and out["settlement"] == "settled", out
+    again, _ = case.run(call)
+    assert again["replayed"] and again["commit"] == out["commit"]
+    held(unknown)
+
+
+def history_moved_off_first_parent(case):
+    """The documented limits: a reset, or a merge that makes the commit a second parent, is held
+    until the first-parent line has the commit again. Writes in place still work."""
+    call = case.split()
+    out, attempt = case.run(call)
+    published, base = out["commit"], case.rev("HEAD^")
+
+    def held():
+        refs = case.refs()
+        write = dict(concept_id="notes/w", expect_sha256="absent", text="Other.", actor=ACTOR,
+                     operation_id=str(uuid.uuid4()))
+        for seen in (case.status(attempt, call), case.recover(attempt, call), case.run(write)[0]):
+            assert seen["effect"] == "uncertain" and "first-parent" in seen["message"], seen
+        assert case.refs() == refs
+
+    case.git("reset", "-q", "--hard", base)
+    held()
+    in_place = proposals.write_direct(case.bundle, "notes/in-place", actor=ACTOR,
+                                      expect_sha256="absent", text="In place.")
+    assert in_place["effect"] == "committed"
+    case.git("reset", "-q", "--hard", published)
+    assert case.status(attempt, call)["settlement"] == "settled"
+    # As after a pull request merge: the commit is an ancestor, by the second parent.
+    case.git("checkout", "-qb", "upstream", base)
+    case.git("commit", "-q", "--allow-empty", "-m", "upstream")
+    case.git("merge", "-q", "--no-ff", "-m", "pull request", "main")
+    case.git("checkout", "-q", "main")
+    case.git("merge", "-q", "--ff-only", "upstream")
+    assert published in case.git("rev-list", "HEAD").decode() and case.rev("HEAD^2") == published
+    held()
+    # The same merge made from the published side keeps the line.
+    case.git("reset", "-q", "--hard", published)
+    case.git("merge", "-q", "--no-ff", "-m", "merge upstream here", "upstream^")
+    assert case.status(attempt, call)["settlement"] == "settled"
+    write = dict(concept_id="notes/w", expect_sha256="absent", text="Other.", actor=ACTOR,
+                 operation_id=str(uuid.uuid4()))
+    assert case.run(write)[0]["settlement"] == "settled"
+
+
+def broken_policy_is_repairable(case):
+    """The owner verbs' lock does not ask for a valid `direct` block: refine repairs one."""
+    purpose = case.root / "meta/purpose.md"
+    good = purpose.read_text()
+    meta, body = frontmatter.parse(good)
+    meta["direct"] = "broken"
+    purpose.write_text(frontmatter.serialize(meta, body))
+    case.git("commit", "-qm", "broken", "--", "meta/purpose.md")
+    proposals.refine(case.bundle, "meta/purpose", good)
+    assert purpose.read_text() == good and not case.git("diff", "HEAD", "--", "meta/purpose.md")
+
+
 CHECKS = (published_with_drafts_and_proposals, single_write_and_noop, killed_after_intent,
           overtaken_attempt, late_child_lands, late_edits_survive, killed_while_settling,
           killed_git_leaves_locks, mixed_refs, refused_before_refs, changes_during_record,
-          intent_is_bound)
+          intent_is_bound, owner_verbs_during_settlement, owner_verbs_wait_for_a_publication,
+          lost_receipts_are_reported, unresolved_merge_refuses, pruned_attempt_is_held,
+          history_moved_off_first_parent, broken_policy_is_repairable)
 
 
 def main(scratch):

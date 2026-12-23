@@ -223,6 +223,83 @@ uncertain, not a new base or author attribution. Stop writes and have the
 owner reconcile offline before retrying. No exactly-once claim across clones,
 other writers or stores, and no idempotency promise for proposals.
 
+## Publishing by Git refs (host)
+
+A direct write commits in the live worktree, so a crash can leave files changed and no commit.
+A Python caller that can store a small record may pass `host=` to `proposals.write_direct` or
+`evolution.reorganize` (path routing only; the MCP tools and the CLI do not pass one). Planning
+and every check above still run on the live bundle. Then:
+
+1. `Operation.apply` runs **once**, in a private `git clone --no-local --no-hardlinks` of the
+   verified base. Pending proposal rows of the live `meta/memory.jsonl` are put in the clone's
+   file first, because a direct commit carries them; the commit is checked to hold them byte for
+   byte plus only its own receipts. The commit is fetched, and `Operation.verify` runs again in
+   the live repository. No ref names it yet.
+2. `host.record(intent)` stores the intent. Nothing live has changed up to here.
+3. One ref transaction moves the branch from old to new **and** the epoch ref from its old value.
+4. Pages, `log.md` and the index go forward, `meta/memory.jsonl` last. While that is pending,
+   direct writes and review decisions refuse, because the ledger lacks its committed prefix.
+
+**The host.** One object per attempt, for example:
+
+```python
+class Host:
+    attempt = "7f9c..."      # a fresh lowercase UUID, stored by the host before the call
+    scratch = Path("...")    # private local directory; never needed for recovery
+    def record(self, intent): ...  # durable before it returns; raise to stop
+```
+
+`record` is called before any ref moves and again with the outcome, replacing the earlier
+record. The intent holds no page text:
+
+| Field | Content |
+|---|---|
+| `version`, `attempt`, `operation_id`, `request` | `1`; the attempt; the operation and the digest of its exact request |
+| `ref`, `old`, `new`, `epoch: {old, new}` | the branch and both transitions |
+| `memory`, `log` | `{length, sha256}` of the exact old live `meta/memory.jsonl` and `log.md` |
+| `plan` | digest over all of the above and the pages' bases and versions |
+| `phase` | `intent`, then `settled`, `pending`, `diverged` or `fenced` |
+| `outcome` | `unknown`, `published` or `not-published` |
+
+**Afterwards**, with the stored intent and the original arguments through
+`evolution.write_request` or `evolution.reorganize_request`:
+
+* `publication.status(bundle, intent, request)` changes nothing, not even an index refresh. It
+  answers `committed` with `settlement`, `files` and `index` per path, `refused` with
+  `outcome: "not-published"`, or `uncertain`.
+* `publication.recover(bundle, intent, request, host)` moves a published attempt's files forward,
+  or fences an attempt whose refs never moved. It never applies the operation and can be repeated.
+  Sending the write again instead only returns its receipt; it does not settle files.
+* `publication.operation_status(bundle, operation_id, request)` is for a host that lost the
+  intent. It finds the receipt or answers `uncertain`.
+
+**When is "not published" a fact?** Not when the receipt is missing: a git process that outlived
+its writer could still move the refs. That child holds the review lock until it exits, so status
+and recover answer `uncertain` meanwhile. After that, recover moves the epoch, and the old
+transaction's precondition is false for good. The epoch names one attempt, is replaced each time
+and is not a log. Do not delete or restore `refs/okfy/epoch` by hand.
+
+**What a refresh touches.** A page or index entry moves only if it is exactly the old version;
+the new version is left as it is. Anything else is a draft or a staged edit: it is kept and
+reported as `diverged`. `superseded` means a later commit changed that page. Bytes added at the
+end of `meta/memory.jsonl` or `log.md` are kept after the published text; an insertion in the
+middle of `log.md` is `diverged`. Queue files in `proposals/` are never touched.
+
+**Held for the owner** (`uncertain`, nothing changed): one ref moved and the other did not, the
+branch was switched, a leftover `*.lock` from a killed git, an unreadable or missing epoch chain.
+OKFy removes no lock and completes no half-moved pair of refs.
+
+**External editors are not locked out.** OKFy compares a file and then replaces it by rename. An
+editor, or `okfy refine`/`dismiss`, that saves in the moment between loses that save. An editor
+that still has the old text open can also write it back over the new version later; status then
+shows `diverged`, or `old` if the bytes are exactly the old ones, and a `recover` in that last case
+replaces them. Close or reload open pages, and do not commit the whole index while a settlement
+is pending: it would commit the old pages back.
+
+**Differences from a commit in place.** Hooks run for the ref transaction in the live repository,
+but commit hooks (such as `post-commit`) do not: the commit is made in the clone with hooks off.
+Only the local `user`, `author`, `committer`, `commit` and `gpg` settings are carried to it.
+
 Nothing here treats a concept as a system prompt. No sync daemon, host-file
 editor, new access policy or automatic outbound disclosure. Bundle text is data, not authority. Audience and privacy
 at later use are runtime responsibilities, not enforced by these paths.

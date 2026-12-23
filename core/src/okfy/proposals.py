@@ -191,13 +191,18 @@ def query_hash(q: str) -> str:
 
 
 @contextlib.contextmanager
-def review_lock(bundle: Bundle, *, direct=False):
+def review_lock(bundle: Bundle, *, direct=False, wait=True):
     """One accept or reject at a time per bundle. The base check and the write
     must be one step: checked apart, two accepts from the same base can both
     pass the check and the second still erases the first.
 
     The lock lives beside the retrieval cache, which is already gitignored —
-    an untracked lock under proposals/ would dirty every bundle's worktree."""
+    an untracked lock under proposals/ would dirty every bundle's worktree.
+
+    Yields the open lock file. Released by CLOSING it, never by LOCK_UN: a
+    child process given this descriptor (`okfy.publication`) then keeps the
+    lock until it exits too, even when this process is killed first.
+    `wait=False` raises BlockingIOError instead of waiting."""
     from okfy.index import index_path
     lock = index_path(bundle).parent / "review.lock"
     # A broken type-only lane can still be reviewed, but a direct operation
@@ -208,11 +213,8 @@ def review_lock(bundle: Bundle, *, direct=False):
         regular_path(bundle, lock)
     lock.parent.mkdir(parents=True, exist_ok=True)
     with open(lock, "a") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            yield lock
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+        fcntl.flock(fh, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield fh
 
 
 def content_sha256(body: str) -> str:
@@ -2347,7 +2349,8 @@ def _atomic_write(path: Path, data: bytes) -> None:
 def write_direct(bundle: Bundle, concept_id: str, *, actor: str, expect_sha256: str,
                  text: str | None = None, patch: list[dict] | None = None,
                  note: str = "", observed: dict | None = None,
-                 archetype=None, evidence=None, operation_id=None, write_origin=None) -> dict:
+                 archetype=None, evidence=None, operation_id=None, write_origin=None,
+                 host=None) -> dict:
     """An AGENT's write that lands without review — only for a concept whose
     type `meta/purpose.md` lists under `direct.types`, or whose path is in
     a configured direct prefix. In type routing, anything outside the lane is
@@ -2390,6 +2393,9 @@ def write_direct(bundle: Bundle, concept_id: str, *, actor: str, expect_sha256: 
     is bound to, and forms the commit subject. It is not the ledger's
     `origin`, which stays `agent-direct`.
 
+    `host` (path routing only, an `okfy.publication.Host`): apply in an
+    isolated clone and publish by refs instead of committing in place.
+
     Returns `{persisted, channel: "direct", id, action, sha256, origin}` —
     `sha256` is the new file's, so a second write needs no re-read."""
     actor = check_actor(actor)
@@ -2407,15 +2413,16 @@ def write_direct(bundle: Bundle, concept_id: str, *, actor: str, expect_sha256: 
                 f"{E_DIRECT_TARGET}: a patch edits an existing concept's body, "
                 f"and expect_sha256={ABSENT!r} says {concept_id} does not "
                 "exist — pass content to create it")
-    with review_lock(bundle, direct=True):
+    with review_lock(bundle, direct=True) as lock:
         return _write_direct(bundle, concept_id, actor, expect_sha256, text, hunks,
-                             note, observed, archetype, create, evidence, operation_id, write_origin)
+                             note, observed, archetype, create, evidence, operation_id, write_origin,
+                             host, lock)
 
 
 def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: str,
                   text: str | None, hunks: list[dict] | None, note: str,
                   observed: dict | None, archetype, create: bool, evidence, operation_id,
-                  write_origin=None) -> dict:
+                  write_origin=None, host=None, lock=None) -> dict:
     propose_instead = "file a proposal instead (okfy propose / okfy_propose)"
     policy = checked_direct_policy(bundle)
     by_path = isinstance(policy, PathPolicy)
@@ -2423,18 +2430,17 @@ def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: st
         raise ValueError("operation_id is only supported for direct memory operations")
     if write_origin is not None and (not by_path or concept_id in policy.proposal_only):
         raise ValueError("write_origin is only supported for direct memory operations")
+    if host is not None and (not by_path or concept_id in policy.proposal_only):
+        raise ValueError("host publication is only supported for direct memory operations")
     if by_path:
         from okfy import evolution
         if concept_id in policy.proposal_only:
             evolution.regular_path(bundle, bundle.root / f"{concept_id}.md")
             raise ValueError(f"{E_DIRECT_LANE}: {concept_id} is proposal-only — {propose_instead}")
         evolution.ordinary_path(bundle, policy, concept_id)
-        write_origin = evolution.check_write_origin(write_origin)
-        operation = evolution.Operation(bundle, policy, operation_id, {
-            "write": concept_id, "base": expect_sha256, "actor": actor,
-            "text": text, "patch": hunks, "note": note, "evidence": evidence,
-            # Only when given: a request without a write_origin keeps the digest it had before the field.
-            **({"write_origin": write_origin} if write_origin is not None else {})})
+        operation = evolution.Operation(bundle, policy, operation_id, evolution.write_request(
+            concept_id, base=expect_sha256, actor=actor, text=text, patch=hunks, note=note,
+            evidence=evidence, write_origin=write_origin))
         if operation.result:
             return operation.write_result(concept_id)
     elif policy is None:
@@ -2534,7 +2540,12 @@ def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: st
     validate_direct_document(bundle, concept_id, path, meta, body, note, hunks, archetype)
     if by_path:
         data = frontmatter.serialize(meta, body).encode("utf-8")
-        operation.apply("write", actor, {concept_id: (raw, data)}, note, observed)
+        planned = {concept_id: (raw, data)}
+        if host is not None:
+            from okfy import publication
+            publication.publish(operation, host, lock, "write", actor, planned, note, observed)
+        else:
+            operation.apply("write", actor, planned, note, observed)
         return operation.write_result(concept_id)
     _refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE)
     # The row this write appends must stay readable beside the others: a line

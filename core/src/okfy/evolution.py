@@ -173,10 +173,30 @@ class ReceiptConflict(ValueError):
     pass
 
 
+def write_request(concept_id, *, base, actor, text=None, patch=None, note="", evidence=None,
+                  write_origin=None):
+    """The canonical request a direct write's operation_id is bound to (see `Operation`)."""
+    write_origin = check_write_origin(write_origin)
+    return {"write": concept_id, "base": base, "actor": check_actor(actor), "text": text,
+            "patch": None if patch is None else p._validate_patch(patch), "note": note,
+            "evidence": evidence,
+            # Only when given: a request without a write_origin keeps the digest it had before the field.
+            **({"write_origin": write_origin} if write_origin is not None else {})}
+
+
+def reorganize_request(*, action, source, bases, actor, destination=None, extract=None):
+    """The canonical request a structural operation_id is bound to."""
+    return dict(action=action, source=source, destination=destination, bases=bases,
+                extract=extract, actor=check_actor(actor))
+
+
 class Operation:
-    def __init__(self, bundle, policy, operation_id, request):
+    def __init__(self, bundle, policy, operation_id, request, *, probe=True):
+        """`probe=False` only binds identity and request, for a read-only caller
+        that verifies a commit it already names; such an operation cannot apply."""
         self.policy = policy
         self.bundle = bundle
+        self.document = request
         self.id = str(uuid.uuid4()) if operation_id is None else operation_id
         if not isinstance(self.id, str) or not re.fullmatch(
                 r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", self.id):
@@ -193,16 +213,17 @@ class Operation:
                 != bundle.root):
             refuse("a standalone committed bundle repository is required")
         self.parent = head(bundle)
-        candidates = git(bundle, "log", "--first-parent", "--format=%H",
-                         f"--grep=^Okfy-Operation: {self.id}$", self.parent).splitlines()
         self.prior = False
         self.result = {}
+        if not probe:
+            return
+        candidates = self.receipts(self.parent)
         if candidates:
             self.prior = True
             try:
                 if len(candidates) != 1:
                     refuse("ambiguous receipt history")
-                self.result = self.verify(candidates[0].decode())
+                self.result = self.verify(candidates[0])
             except ReceiptConflict:
                 raise
             except (KeyError, TypeError, ValueError, OSError):
@@ -214,6 +235,11 @@ class Operation:
             reason = self._capture_before_images()
             if reason:
                 self.result = self.uncertain(reason)
+
+    def receipts(self, rev):
+        """Commits on `rev`'s first-parent history that name this operation; not yet proof."""
+        return git(self.bundle, "log", "--first-parent", "--format=%H",
+                   f"--grep=^Okfy-Operation: {self.id}$", rev).decode("ascii").split()
 
     def _capture_before_images(self):
         """Return an inspection reason, or keep the checked baseline for apply."""
@@ -449,9 +475,10 @@ def _check_retirement(bundle, docs, source):
 
 
 def reorganize(bundle, *, action, source, destination, bases, actor, operation_id,
-               extract=None, archetype=None):
+               extract=None, archetype=None, host=None):
+    """`host` (an `okfy.publication.Host`): apply in an isolated clone and publish by refs."""
     actor = check_actor(actor)
-    with p.review_lock(bundle, direct=True):
+    with p.review_lock(bundle, direct=True) as lock:
         policy = checked_direct_policy(bundle)
         if not isinstance(policy, PathPolicy):
             refuse("operator must configure direct.prefixes")
@@ -463,8 +490,9 @@ def reorganize(bundle, *, action, source, destination, bases, actor, operation_i
             refuse("only split takes (and requires) an exact extract")
         for cid in {source, destination, *bases} - {None}:
             ordinary_path(bundle, policy, cid)
-        op = Operation(bundle, policy, operation_id, dict(action=action, source=source,
-                       destination=destination, bases=bases, extract=extract, actor=actor))
+        op = Operation(bundle, policy, operation_id, reorganize_request(
+            action=action, source=source, destination=destination, bases=bases,
+            extract=extract, actor=actor))
         if op.result:
             return op.result if "error" in op.result else {**op.result, "replayed": True}
 
@@ -562,4 +590,7 @@ def reorganize(bundle, *, action, source, destination, bases, actor, operation_i
             refuse("bases must name exactly source, destination (not for delete) and rewritten backlinks")
         for cid, (before, after) in planned.items():
             p._refuse_base_moved(cid, bases[cid], digest(before))
+        if host is not None:
+            from okfy import publication
+            return {**publication.publish(op, host, lock, action, actor, planned), "replayed": False}
         return {**op.apply(action, actor, planned), "replayed": False}

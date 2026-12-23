@@ -93,6 +93,21 @@ CODES: dict[str, dict] = {
         "summary": "memory mutation failed; the before-images were restored at unchanged HEAD",
         "way_out": "inspect the bundle repository before retrying",
     },
+    "E_PUBLICATION_INTENT": {
+        "kind": "error",
+        "summary": "the host did not store the intent of a published memory write; no ref was touched",
+        "way_out": "restore the host's storage, then retry with a new attempt",
+    },
+    "E_PUBLICATION_NOT_PUBLISHED": {
+        "kind": "error",
+        "summary": "this publication attempt did not move the branch and, by the epoch ref, no longer can",
+        "way_out": "if receipts is empty, send the same request again with a new attempt",
+    },
+    "E_PUBLICATION_PREPARE": {
+        "kind": "error",
+        "summary": "the isolated apply of a published memory write did not commit; the live bundle is unchanged",
+        "way_out": "inspect the precondition the message names before retrying",
+    },
     "E_MEMORY_UNCERTAIN": {
         "kind": "error",
         "summary": "memory persistence, rollback or the committed receipt could not be confirmed",

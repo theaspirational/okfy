@@ -1,0 +1,561 @@
+#!/usr/bin/env python3
+"""Interrupt real published memory writes and check what status and recover make of them.
+
+    python3 scripts/publication-harness.py [scratch-dir]
+
+Standard library and git only (plus okfy's own PyYAML); needs no install and no network. Every
+bundle, page and actor is fictional and built below the scratch directory. Writers run as separate
+processes through the public functions (`write_direct`, `reorganize`, `publication.*`) and are
+stopped with SIGKILL while a real git hook holds the git child at a known point. Nothing is
+patched, and no check removes a lock, ref or file to make a recovery succeed. The mixed-refs case
+needs strace to stop git between two renames; without it, it is reported as SKIP.
+"""
+import contextlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve()
+CORE = HERE.parents[1] / "core/src"
+ACTOR = "fixture/1"
+A, B, C = "notes/a", "notes/b", "core/deep/c"
+LEDGER = "meta/memory.jsonl"
+
+
+def clean_env(scratch):
+    """An allowlist: nothing of the caller's environment or git configuration reaches a check."""
+    env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": str(scratch), "TMPDIR": str(scratch),
+           "LC_ALL": "C.UTF-8", "PYTHONDONTWRITEBYTECODE": "1", "GIT_CONFIG_NOSYSTEM": "1",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "OKFY_HARNESS": "1"}
+    if CORE.is_dir():
+        env["PYTHONPATH"] = str(CORE)
+    for role in ("AUTHOR", "COMMITTER"):
+        env[f"GIT_{role}_NAME"], env[f"GIT_{role}_EMAIL"] = "Fixture", "fixture@example.invalid"
+    return env
+
+
+if os.environ.get("OKFY_HARNESS") != "1":
+    base = Path(sys.argv[1] if len(sys.argv) > 1 else tempfile.gettempdir()).resolve()
+    with tempfile.TemporaryDirectory(prefix="okfy-publication-", dir=base) as made:
+        sys.exit(subprocess.run([sys.executable, str(HERE), made], env=clean_env(made)).returncode)
+
+from okfy import evolution, frontmatter, memory, proposals, publication  # noqa: E402
+from okfy.bundle import Bundle  # noqa: E402
+from okfy.init import init_bundle  # noqa: E402
+
+
+class FileHost:
+    """The Host of docs/evolutionary-memory.md: one JSON file per attempt, durable before return."""
+
+    def __init__(self, base, attempt, mode=""):
+        self.attempt, self.scratch, self.mode = attempt, base / "scratch", mode
+        self.file = base / "host" / f"{attempt}.json"
+
+    def record(self, intent):
+        if self.mode == "refuse":
+            raise OSError("fictional full disk")
+        tmp = self.file.with_suffix(".tmp")
+        with open(tmp, "w") as fh:
+            json.dump(intent, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, self.file)
+        page, ledger = self.scratch.parent / f"bundle/{A}.md", self.scratch.parent / f"bundle/{LEDGER}"
+        if self.mode == "edit" and intent["phase"] == "intent":
+            page.write_bytes(page.read_bytes() + b"\nEditor draft.\n")
+        if self.mode == "file" and intent["phase"] == "intent":
+            memory.record(Bundle(self.scratch.parent / "bundle"), "propose", actor=ACTOR, proposal="late",
+                          target="charter", action="update", content_sha256="0" * 64)
+        if self.mode == "die":
+            os.kill(os.getpid(), signal.SIGKILL)
+
+
+def writer(base, call, attempt, mode):
+    """The writer process. Reports its result and where each Operation.apply ran."""
+    base, call = Path(base), json.loads(call)
+    real, applied = evolution.Operation.apply, []
+
+    def counted(self, *args, **kw):
+        applied.append(str(self.bundle.root))
+        return real(self, *args, **kw)
+    evolution.Operation.apply = counted     # observes only
+    function = proposals.write_direct if "concept_id" in call else evolution.reorganize
+    args = [call.pop("concept_id")] if "concept_id" in call else []
+    try:
+        out = function(Bundle(base / "bundle"), *args, **call, host=FileHost(base, attempt, mode))
+    except ValueError as exc:
+        out = {"effect": "refused", "raised": str(exc)}
+    print(json.dumps({**out, "applied": applied}))
+
+
+HOOK = """#!/bin/sh
+# Hold git at one point ({point}) until the check says go.
+{when}
+echo $PPID > "{flag}/reached"
+while [ ! -e "{flag}/go" ]; do sleep 0.02; done
+"""
+
+
+class Case:
+    def __init__(self, base):
+        self.base, self.root = base, base / "bundle"
+        for name in ("empty", "scratch", "host"):
+            (base / name).mkdir(parents=True)
+        init_bundle(self.root, base / "empty")
+        self.git("branch", "-M", "main")
+        purpose = self.root / "meta/purpose.md"
+        meta, body = frontmatter.parse(purpose.read_text())
+        meta["direct"] = {"prefixes": ["core/", "notes/"], "proposal_only": ["charter"]}
+        purpose.write_text(frontmatter.serialize(meta, body))
+        for cid, text in ((A, "One.\n\nTwo [other](b.md)."), (B, "Look at [one](a.md)."),
+                          ("charter", "Provisioned."), ("notes/free", "Unrelated.")):
+            path = self.root / f"{cid}.md"
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(frontmatter.serialize(evolution.minimal_metadata(cid, text), text))
+        self.git("add", "-A")
+        self.git("commit", "-qm", "fictional provisioning")
+        self.bundle = Bundle(self.root)
+        self.propose("First")
+
+    def git(self, *args, check=True, **kw):
+        return subprocess.run(["git", "-C", str(self.root), *args], check=check,
+                              capture_output=True, **kw).stdout
+
+    def rev(self, name="HEAD"):
+        return self.git("rev-parse", "-q", "--verify", name, check=False).decode().strip()
+
+    def refs(self):
+        return self.rev("refs/heads/main"), self.rev(publication.EPOCH)
+
+    def read(self, rel):
+        path = self.root / rel
+        return path.read_bytes() if path.exists() else None
+
+    def sha(self, cid):
+        return evolution.digest(self.read(f"{cid}.md"))
+
+    def propose(self, word):
+        """A real pending proposal: a queue file and an uncommitted ledger row."""
+        meta = {**evolution.minimal_metadata("charter", word), "title": f"{word} charter"}
+        return proposals.propose(self.bundle, meta, f"{word} fictional charter text.", "charter",
+                                 "update", f"{word} note", actor=ACTOR)
+
+    def split(self):
+        return dict(action="split", source=A, destination=C, extract="One.", actor=ACTOR,
+                    bases={A: self.sha(A), C: "absent"}, operation_id=str(uuid.uuid4()))
+
+    def move(self):
+        return dict(action="move", source=A, destination=C, actor=ACTOR,
+                    bases={A: self.sha(A), B: self.sha(B), C: "absent"},
+                    operation_id=str(uuid.uuid4()))
+
+    def request(self, call):
+        call = {k: v for k, v in call.items() if k != "operation_id"}
+        if "concept_id" in call:
+            return evolution.write_request(call["concept_id"], base=call["expect_sha256"],
+                                           actor=call["actor"], text=call["text"])
+        return evolution.reorganize_request(**call)
+
+    def start(self, call, mode="", wrap=()):
+        attempt = str(uuid.uuid4())
+        child = subprocess.Popen([*wrap, sys.executable, str(HERE), "--writer", str(self.base),
+                                  json.dumps(call), attempt, mode], stdout=subprocess.PIPE)
+        return child, attempt
+
+    def run(self, call, mode="", wrap=()):
+        child, attempt = self.start(call, mode, wrap)
+        out = child.communicate(timeout=60)[0]
+        return (json.loads(out) if out else None), attempt
+
+    def intent(self, attempt):
+        return json.loads((self.base / "host" / f"{attempt}.json").read_text())
+
+    def snapshot(self):
+        return {str(path): (path.lstat().st_mtime_ns, path.read_bytes())
+                for path in self.root.rglob("*") if path.is_file()}
+
+    def status(self, attempt, call):
+        before = self.snapshot()
+        out = publication.status(self.bundle, self.intent(attempt), self.request(call))
+        assert self.snapshot() == before, "status changed the bundle"
+        return out
+
+    def recover(self, attempt, call):
+        return publication.recover(self.bundle, self.intent(attempt), self.request(call),
+                                   FileHost(self.base, attempt))
+
+    @contextlib.contextmanager
+    def held_at(self, hook, when, call):
+        """A writer whose git child is stopped inside `hook`. Yields (writer, attempt, git pid)."""
+        flag = self.base / f"flag-{uuid.uuid4()}"
+        flag.mkdir()
+        path = self.root / ".git/hooks" / hook
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(HOOK.format(point=hook, when=when, flag=flag))
+        path.chmod(0o755)
+        child, attempt = self.start(call)
+        try:
+            wait(lambda: (flag / "reached").exists() and (flag / "reached").read_text().strip()
+                 or child.poll() is not None)
+            assert child.poll() is None, "the writer ended before the hook"
+            self.release = (flag / "go").touch
+            yield child, attempt, int((flag / "reached").read_text())
+        finally:
+            (flag / "go").touch()
+            child.kill()
+            child.wait()
+            path.unlink()
+
+
+def wait(ready):
+    end = time.monotonic() + 30
+    while not ready():
+        assert time.monotonic() < end, "timed out"
+        time.sleep(0.02)
+
+
+def on_refs(state):
+    return f'[ "$1" = {state} ] && grep -q refs/okfy/epoch || exit 0'
+
+
+def kill(child):
+    child.send_signal(signal.SIGKILL)
+    child.wait()
+
+
+def quiet(case, attempt, call):
+    """Wait until no process holds the review lock (the late git child has ended)."""
+    wait(lambda: "review lock" not in publication.status(
+        case.bundle, case.intent(attempt), case.request(call)).get("message", ""))
+
+
+# --- checks ---------------------------------------------------------------------------------------
+
+def published_with_drafts_and_proposals(case):
+    """Multi-page change; pending proposals, a staged edit and drafts come through byte for byte."""
+    case.propose("Second")
+    free = case.root / "notes/free.md"
+    free.write_text(free.read_text() + "\nStaged draft.\n")
+    case.git("add", "notes/free.md")
+    free.write_text(free.read_text() + "\nUnstaged draft.\n")
+    (case.root / "notes/new-draft.md").write_text(
+        "---\ntype: Memory\ntitle: Draft\ndescription: Untracked\n---\nUntracked.\n")
+    kept = {p: p.read_bytes() for p in [free, case.root / "notes/new-draft.md",
+                                        *(case.root / "proposals").iterdir()]}
+    staged, ledger, log, old = case.git("diff", "--cached"), case.read(LEDGER), case.read("log.md"), case.rev()
+    call = case.move()
+    out, attempt = case.run(call)
+    assert (out["effect"], out["outcome"], out["settlement"]) == ("committed", "published", "settled"), out
+    assert out["applied"] and len(out["applied"]) == 1 and not out["applied"][0].startswith(str(case.root))
+    assert not any((case.base / "scratch").iterdir())
+    main, epoch = case.refs()
+    assert main == out["commit"] and case.rev("HEAD^") == old
+    assert json.loads(case.git("cat-file", "blob", epoch))["commit"] == main
+    intent = case.intent(attempt)
+    assert (intent["phase"], intent["outcome"]) == ("settled", "published")
+    assert intent["memory"] == {"length": len(ledger), "sha256": evolution.digest(ledger)}
+    assert intent["log"] == {"length": len(log), "sha256": evolution.digest(log)}
+    assert len(json.dumps(intent)) < 1500 and "Two" not in json.dumps(intent)
+    committed = case.git("show", f"HEAD:{LEDGER}")
+    assert committed.startswith(ledger) and committed == case.read(LEDGER)
+    assert committed[len(ledger):].count(b"\n") == 3        # its own receipts, nothing else
+    assert all(p.read_bytes() == data for p, data in kept.items())
+    assert case.git("diff", "--cached") == staged
+    assert case.read(f"{A}.md") is None and b"/core/deep/c.md" in case.read(f"{B}.md")
+    assert case.status(attempt, call)["settlement"] == "settled"
+    assert publication.operation_status(case.bundle, call["operation_id"], case.request(call))["commit"] == main
+    replay = evolution.reorganize(case.bundle, **call)
+    assert replay["replayed"] and replay["commit"] == main and case.refs() == (main, epoch)
+    # The next publication, a merge, and an ordinary one in place still work on top.
+    merge = dict(action="merge", source=C, destination=B, actor=ACTOR,
+                 bases={C: case.sha(C), B: case.sha(B)}, operation_id=str(uuid.uuid4()))
+    # (B links to C, so its link follows the text into B itself.)
+    out, _ = case.run(merge)
+    assert out["effect"] == "committed" and out["settlement"] == "settled", out
+    assert case.status(attempt, call)["files"][f"{B}.md"] == "superseded"
+    assert case.status(attempt, call)["effect"] == "committed"
+
+
+def single_write_and_noop(case):
+    call = dict(concept_id="notes/w", expect_sha256="absent", text="Fictional.", actor=ACTOR,
+                operation_id=str(uuid.uuid4()))
+    out, attempt = case.run(call)
+    assert out["effect"] == "committed" and out["id"] == "notes/w" and not out["replayed"]
+    assert out["sha256"] == case.sha("notes/w")
+    assert case.status(attempt, call)["outcome"] == "published"
+    refs = case.refs()
+    out, attempt = case.run({**call, "expect_sha256": case.sha("notes/w"), "operation_id": str(uuid.uuid4())})
+    assert out["effect"] == "no-op" and case.refs() == refs
+    assert not (case.base / "host" / f"{attempt}.json").exists()
+
+
+def killed_after_intent(case):
+    """Killed between the intent and the refs. Only the fence makes it a nonpublication."""
+    call, before, tree = case.split(), case.refs(), case.git("status", "--porcelain")
+    out, attempt = case.run(call, "die")
+    assert out is None and case.refs() == before and case.git("status", "--porcelain") == tree
+    intent = case.intent(attempt)
+    assert (intent["phase"], intent["outcome"]) == ("intent", "unknown")
+    assert case.status(attempt, call)["effect"] == "uncertain"
+    seen = publication.operation_status(case.bundle, call["operation_id"], case.request(call))
+    assert seen["effect"] == "uncertain" and "does not prove" in seen["message"]
+    late = "\n".join(("start", f"update {publication.EPOCH} {intent['epoch']['new']} {intent['epoch']['old']}",
+                      f"update refs/heads/main {intent['new']} {intent['old']}", "commit", ""))
+    for _ in range(2):
+        out = case.recover(attempt, call)
+        assert (out["effect"], out["outcome"], out["receipts"]) == ("refused", "not-published", []), out
+    assert case.intent(attempt)["outcome"] == "not-published"
+    assert case.refs()[0] == before[0] and case.git("status", "--porcelain") == tree
+    # The very transaction the dead writer was about to run arrives now, late.
+    fenced = case.refs()
+    assert subprocess.run(["git", "-C", str(case.root), "update-ref", "--stdin"], input=late.encode(),
+                          capture_output=True).returncode != 0
+    assert case.refs() == fenced
+    # The same request, a new attempt. The first attempt stays not published.
+    out, _ = case.run(call)
+    assert out["effect"] == "committed"
+    first = case.status(attempt, call)
+    assert first["outcome"] == "not-published" and first["receipts"] == [case.rev()]
+
+
+def overtaken_attempt(case):
+    """Killed after the intent and never recovered; another attempt takes the epoch."""
+    call = case.split()
+    _, attempt = case.run(call, "die")
+    other = dict(concept_id="notes/w", expect_sha256="absent", text="Other.", actor=ACTOR,
+                 operation_id=str(uuid.uuid4()))
+    assert case.run(other)[0]["effect"] == "committed"
+    out = case.status(attempt, call)
+    assert (out["outcome"], out["receipts"]) == ("not-published", [])
+
+
+def late_child_lands(case):
+    """The writer dies, its git child lives on and publishes later."""
+    call, before = case.move(), case.refs()
+    with case.held_at("reference-transaction", on_refs("prepared"), call) as (child, attempt, _):
+        kill(child)
+        for ask in (case.status, case.recover):
+            out = ask(attempt, call)
+            assert out["effect"] == "uncertain" and "review lock" in out["message"], out
+        assert case.refs() == before
+        case.release()
+        quiet(case, attempt, call)
+    out = case.status(attempt, call)
+    assert (out["outcome"], out["settlement"]) == ("published", "pending"), out
+    assert case.read(f"{A}.md") is not None and case.read(f"{C}.md") is None
+    # Until the files follow, no direct write may build on them. A proposal may still be filed.
+    between = proposals.write_direct(case.bundle, "notes/w", actor=ACTOR, expect_sha256="absent",
+                                     text="Between.")
+    assert between["effect"] == "uncertain" and "committed prefix is missing" in between["message"]
+    ledger = case.read(LEDGER)
+    filed = case.propose("Third")
+    row = case.read(LEDGER)[len(ledger):]
+    out = case.recover(attempt, call)
+    assert (out["outcome"], out["settlement"]) == ("published", "settled"), out
+    assert case.git("status", "--porcelain").split(b"\n")[:-1] == [
+        b" M meta/memory.jsonl", b"?? proposals/"]
+    assert case.recover(attempt, call)["settlement"] == "settled"
+    assert row and case.read(LEDGER) == case.git("show", f"HEAD:{LEDGER}") + row and filed.exists()
+
+
+def late_edits_survive(case):
+    """After the refs, before the files: drafts, a staged edit and later appends arrive."""
+    call = case.move()
+    with case.held_at("reference-transaction", on_refs("committed"), call) as (child, attempt, _):
+        kill(child)
+        case.release()
+        quiet(case, attempt, call)
+    page, log = case.root / f"{B}.md", case.root / "log.md"
+    draft = page.read_bytes() + b"\nEditor draft.\n"
+    page.write_bytes(draft)
+    source = case.root / f"{A}.md"
+    original = source.read_bytes()
+    source.write_bytes(original + b"\nStaged words.\n")
+    case.git("add", f"{A}.md")
+    staged = case.git("ls-files", "-s", "--", f"{A}.md")
+    source.write_bytes(original)
+    old_ledger = case.read(LEDGER)
+    memory.record(case.bundle, "propose", actor=ACTOR, proposal="late", target="charter",
+                  action="update", content_sha256="0" * 64)
+    row = case.read(LEDGER)[len(old_ledger):]
+    with open(log, "ab") as fh:
+        fh.write(b"\n- owner: later line\n")
+    out = case.recover(attempt, call)
+    assert (out["outcome"], out["settlement"]) == ("published", "diverged"), out
+    assert out["files"][f"{B}.md"] == "diverged" and page.read_bytes() == draft
+    assert out["index"][f"{A}.md"] == "diverged" and case.git("ls-files", "-s", "--", f"{A}.md") == staged
+    assert not source.exists() and case.read(f"{C}.md") == case.git("show", f"HEAD:{C}.md")
+    assert case.git("ls-files", "-s", "--", f"{C}.md")
+    assert case.read(LEDGER) == case.git("show", f"HEAD:{LEDGER}") + row
+    assert case.read("log.md") == case.git("show", "HEAD:log.md") + b"\n- owner: later line\n"
+    assert case.status(attempt, call)["settlement"] == "diverged"
+
+
+def killed_while_settling(case):
+    """Killed after the index went forward and before the ledger did."""
+    call = case.split()
+    with case.held_at("post-index-change", ":", call) as (child, attempt, _):
+        kill(child)
+        case.release()
+        quiet(case, attempt, call)
+    out = case.status(attempt, call)
+    assert out["settlement"] == "pending" and out["files"][LEDGER] == "old", out
+    assert out["files"][f"{A}.md"] == "new" and set(out["index"].values()) == {"new"}
+    # An unrelated owner commit in between does not strand it.
+    (case.root / "notes/free.md").write_text("---\ntype: Memory\ntitle: F\ndescription: F\n---\nOwner.\n")
+    case.git("commit", "-qm", "owner", "--", "notes/free.md")
+    assert case.recover(attempt, call)["settlement"] == "settled"
+    assert publication.operation_status(case.bundle, call["operation_id"],
+                                        case.request(call))["commit"] == case.rev("HEAD^")
+
+
+def killed_git_leaves_locks(case):
+    """git itself is killed with its ref locks taken; its hook lives on. Held, never cleaned up."""
+    call, before = case.split(), case.refs()
+    with case.held_at("reference-transaction", on_refs("prepared"), call) as (child, attempt, pid):
+        os.kill(pid, signal.SIGKILL)
+        assert "review lock" in case.status(attempt, call)["message"]
+        case.release()
+        out = json.loads(child.communicate(timeout=30)[0])
+    assert out["effect"] == "uncertain" and "fenced" in out["message"], out
+    assert case.recover(attempt, call)["effect"] == "uncertain"
+    assert case.refs() == before and (case.root / ".git/refs/heads/main.lock").exists()
+
+
+def mixed_refs(case):
+    """git killed between its two ref renames: the epoch moved, the branch did not."""
+    if not shutil.which("strace"):
+        return "SKIP: needs strace"
+    lock = ".git/refs/heads/main.lock"
+    wrap = ("strace", "-f", "-qq", "-o", "/dev/null", "-e", "trace=rename", "-P", lock,
+            "-P", str(case.root / lock), "-e", "inject=rename:error=EIO:signal=SIGKILL")
+    call, before = case.split(), case.refs()
+    out, attempt = case.run(call, "", wrap)
+    if out is None:
+        return "SKIP: strace may not trace here"
+    main, epoch = case.refs()
+    assert main == before[0] and epoch == case.intent(attempt)["epoch"]["new"], (before, main, epoch, out)
+    for seen in (out, case.status(attempt, call), case.recover(attempt, call)):
+        assert seen["effect"] == "uncertain" and "mixed refs" in seen["message"], seen
+    assert case.refs() == (main, epoch)
+    again, _ = case.run({**call, "operation_id": str(uuid.uuid4())})
+    assert again["effect"] == "uncertain" and "mixed refs" in again["message"], again
+    # The other half: the branch has the commit, the epoch does not.
+    other = Case(case.base / "other")
+    call = other.split()
+    _, attempt = other.run(call, "die")
+    other.git("update-ref", "refs/heads/main", other.intent(attempt)["new"])
+    for seen in (other.status(attempt, call), other.recover(attempt, call)):
+        assert seen["effect"] == "uncertain" and "mixed refs" in seen["message"], seen
+
+
+def refused_before_refs(case):
+    """Every precondition that must stop a publication leaves refs, files and index alone."""
+    def untouched(call, mode=""):
+        before = case.refs(), case.git("ls-files", "-s"), case.git("status", "--porcelain")
+        out, attempt = case.run(call, mode)
+        assert "error" in out or "raised" in out, out
+        assert before == (case.refs(), case.git("ls-files", "-s"), case.git("status", "--porcelain"))
+        return out, attempt
+
+    call = case.split()
+    out, attempt = untouched(call, "refuse")
+    assert out["error"] == "E_PUBLICATION_INTENT" and not (case.base / "host" / f"{attempt}.json").exists()
+    page, clean = case.root / f"{A}.md", case.read(f"{A}.md")
+    page.write_bytes(clean + b"\nStaged.\n")
+    case.git("add", f"{A}.md")
+    page.write_bytes(clean)
+    assert "staged change" in untouched(call)[0]["raised"]
+    case.git("reset", "-q", "--", f"{A}.md")
+    page.write_bytes(clean + b"\nDraft.\n")
+    assert "committed bytes" in untouched(call)[0]["message"]
+    page.write_bytes(clean)
+    ledger = case.read(LEDGER)
+    memory.record(case.bundle, "accept", actor=ACTOR, proposal=None, target=A, action="update",
+                  content_sha256="0" * 64)
+    assert "uncommitted mutation" in untouched(call)[0]["message"]
+    (case.root / LEDGER).write_bytes(ledger)
+    # Retirement still looks at the live queue and drafts, which a clone does not have.
+    case.git("checkout", "-q", "--", ".", ":!" + LEDGER)
+    draft = case.root / "notes/linker.md"
+    draft.write_text("---\ntype: Memory\ntitle: L\ndescription: L\n---\nSee [a](a.md).\n")
+    assert "backlink notes/linker" in untouched(case.move())[0]["raised"]
+    draft.unlink()
+    proposals.propose(case.bundle, evolution.minimal_metadata(A, "Edit."), "Edit.", A, "update",
+                      "queue", actor=ACTOR)
+    assert "open proposal" in untouched(case.move())[0]["raised"]
+
+
+def changes_during_record(case):
+    """The host may take its time: a draft then stops the refs, a later proposal row does not."""
+    call, main, ledger = case.split(), case.rev(), case.read(LEDGER)
+    out, attempt = case.run(call, "edit")
+    assert out["outcome"] == "not-published" and "notes/a.md" in out["message"], out
+    assert case.rev() == main and case.read(f"{A}.md").endswith(b"Editor draft.\n")
+    assert case.read(LEDGER) == ledger and case.intent(attempt)["outcome"] == "not-published"
+    case.git("restore", f"{A}.md")
+    out, attempt = case.run(call, "file")
+    assert out["settlement"] == "settled" and case.intent(attempt)["memory"]["length"] == len(ledger), out
+    committed = case.git("show", f"HEAD:{LEDGER}")
+    assert b'"late"' not in committed and case.read(LEDGER).startswith(committed)
+    assert case.read(LEDGER)[len(committed):].count(b'"late"') == 1
+
+
+def intent_is_bound(case):
+    """Another request, or an altered intent, is refused rather than answered."""
+    call = case.split()
+    _, attempt = case.run(call)
+    intent, request = case.intent(attempt), case.request(call)
+    zero = {"length": 0, "sha256": evolution.digest(b"")}
+    for changed, asked in ((intent, {**request, "actor": "other/1"}), ({**intent, "memory": zero}, request),
+                           ({**intent, "attempt": str(uuid.uuid4())}, request), ({}, request)):
+        for ask in (publication.status, publication.recover):
+            try:
+                ask(case.bundle, changed, asked)
+            except ValueError:
+                continue
+            raise AssertionError("answered a request it cannot verify")
+    # A ledger cut inside the published rows is not "old plus later rows".
+    whole = case.read(LEDGER)
+    for cut in (whole[:-1], whole[:intent["memory"]["length"] + 9]):
+        (case.root / LEDGER).write_bytes(cut)
+        assert case.recover(attempt, call)["files"][LEDGER] == "diverged" and case.read(LEDGER) == cut
+
+
+CHECKS = (published_with_drafts_and_proposals, single_write_and_noop, killed_after_intent,
+          overtaken_attempt, late_child_lands, late_edits_survive, killed_while_settling,
+          killed_git_leaves_locks, mixed_refs, refused_before_refs, changes_during_record,
+          intent_is_bound)
+
+
+def main(scratch):
+    """Each check has its own bundle and process, so a few run at a time."""
+    def one(check):
+        done = subprocess.run([sys.executable, str(HERE), "--check", check.__name__, scratch],
+                              capture_output=True, text=True, timeout=120)
+        said = (done.stdout.strip() or "FAILED") if done.returncode == 0 else "FAILED"
+        print(f"{check.__name__}: {said}" + (f"\n{done.stderr}" if said == "FAILED" else ""), flush=True)
+        return said
+    with ThreadPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
+        said = list(pool.map(one, CHECKS))
+    failed, skipped = said.count("FAILED"), sum(s.startswith("SKIP") for s in said)
+    print(f"{len(CHECKS) - failed - skipped} passed, {failed} failed, {skipped} skipped")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--writer":
+        writer(*sys.argv[2:])
+    elif sys.argv[1] == "--check":
+        name, where = sys.argv[2:]
+        print(globals()[name](Case(Path(where) / name)) or "ok")
+    else:
+        sys.exit(main(sys.argv[1]))

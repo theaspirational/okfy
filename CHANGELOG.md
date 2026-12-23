@@ -5,6 +5,18 @@ their history is not something this file can verify.
 
 ## Unreleased
 
+### Memory writes can be published by Git refs, with a read-only status
+
+`write_direct` and `evolution.reorganize` take an optional `host` (`okfy.publication.Host`).
+With it the change is applied once in an isolated clone, the caller stores a compact intent, and
+only then do the branch and the epoch ref `refs/okfy/epoch` move together; files and index follow
+forward. `publication.status` says what became of an attempt without changing anything, and
+`publication.recover` settles a published attempt or fences one that never moved the refs, so a
+late git child cannot publish it. Drafts, staged edits, proposals and later ledger rows are kept;
+mixed refs and other unclear states are held. Without `host` nothing changes, and the MCP tools
+do not pass one yet. `scripts/publication-harness.py` interrupts real writers to check this. See
+[evolutionary memory](docs/evolutionary-memory.md#publishing-by-git-refs-host).
+
 ### `okfy_reorganize` can delete a page
 
 `action: "delete"` removes `source` in one commit, with the same retirement checks as move and

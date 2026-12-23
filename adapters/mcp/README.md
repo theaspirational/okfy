@@ -230,8 +230,11 @@ server's environment, direct changes are [published by Git refs](../../docs/evol
 and never committed in place. An unusable value, or `--http`, refuses to start.
 
 - `okfy_write` and `okfy_reorganize` list an optional `attempt`: a fresh lowercase UUID the host
-  stored. A direct change without a valid one is refused. A proposal-only concept is filed as
-  before; `attempt` is then not used and nothing is recorded.
+  stored. Without a valid one every call is refused.
+- Nothing on this connection files a proposal, because there would be no intent to recover it by.
+  `okfy_propose` is not listed and cannot be called, and `okfy_write` refuses a proposal-only
+  concept (`E_DIRECT_LANE`) before any effect or record request. The shared descriptions of the
+  other tools still mention proposals; file those over an ordinary connection.
 - During the call the server sends a request on the same connection:
   `{"method": "host/command", "params": {"command": "okfy/publication-record", "intent": {...}}}`.
   Store the intent under its `attempt`, then answer with the same id and the result
@@ -242,8 +245,12 @@ and never committed in place. An unusable value, or `--http`, refuses to start.
 - Server request ids start at 0 and are independent of the client's ids.
 - `okfy_publication_recover(intent)` returns `okfy.publication.recover(bundle, intent)` as it is,
   without the original request and without a record request. It is listed on this connection only.
-- Other calls are answered meanwhile. Cancelling the tool call does not stop a publication; the
-  outcome still arrives as the second request.
+- Other calls are answered meanwhile.
+- After cancelling the tool call, or losing the connection, the outcome is **uncertain**: the
+  publication may have happened, and neither a result nor the second request is promised. Call
+  `okfy_publication_recover` with the stored intent (over a new connection if need be), and again
+  while it answers `uncertain`; do not send the change again before it is settled. If no intent
+  request was confirmed, no ref moved.
 
 ## Transports: stdio, or HTTP behind a token
 

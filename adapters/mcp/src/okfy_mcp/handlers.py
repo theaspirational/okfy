@@ -992,9 +992,9 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
     process's own session trace, whether the concept was shown here
     (`target_shown`) and at this very sha256 (`base_shown`).
 
-    `host` (`okfy_mcp.publication_host.StdioHost`): publish through it, or not at
-    all. A proposal-only concept is still filed, straight from here: nothing is
-    published then, so no attempt is needed, and `write_direct` is not entered."""
+    `host` (`okfy_mcp.publication_host.StdioHost`): publish through it, or refuse.
+    Nothing is ever filed as a proposal then: the host holds no intent for one, so
+    after a lost result it could only file it again."""
     if t.is_workspace:
         return {"error": E_WRITE_WORKSPACE,
                 "message": f"{E_WRITE_WORKSPACE}: write targets a single "
@@ -1003,27 +1003,15 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
                 "way_out": "point the server at the target member bundle's "
                           "own path, not the workspace"}
     create = expect_sha256 == proposals.ABSENT
-
-    def file_proposal():
-        out = h_propose(t, target=concept_id,
-                        action="create" if create else "update", note=note,
-                        content=content, actor=actor,
-                        evidence=evidence or {"kind": "agent-inference"},
-                        patch=patch, session=session, expect_sha256=expect_sha256)
-        if "error" not in out:
-            out["channel"] = "proposal"
-        return out
-
     if host is not None:
+        host.require_attempt()
         policy = checked_direct_policy(t.bundle)
-        if host.attempt is not None or not isinstance(policy, PathPolicy) \
-                or concept_id not in policy.proposal_only:
-            host.require_attempt()
         if isinstance(policy, PathPolicy) and concept_id in policy.proposal_only:
-            if operation_id is not None or write_origin is not None:
-                raise ValueError("operation_id and write_origin are only supported for "
-                                 "direct memory operations")
-            return file_proposal()
+            return {"error": proposals.E_DIRECT_LANE,
+                    "message": f"{proposals.E_DIRECT_LANE}: {concept_id} is proposal-only, and "
+                               "this connection only publishes; nothing was written or filed",
+                    "way_out": "leave the concept to its owner, or file a proposal over an "
+                               "ordinary connection"}
     observed = None
     if session is not None:
         observed = session.observed(concept_id)
@@ -1043,9 +1031,17 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
             # who moved it and when, from git, so the refused writer can
             # decide without a second call (okfy_diff shows the change)
             env.update(history.last_change(t.bundle, concept_id))
-        if env["error"] not in (proposals.E_DIRECT_LANE, proposals.E_DIRECT_DISABLED):
+        if host is not None or env["error"] not in (
+                proposals.E_DIRECT_LANE, proposals.E_DIRECT_DISABLED):
             return env
-        return file_proposal()
+        out = h_propose(t, target=concept_id,
+                        action="create" if create else "update", note=note,
+                        content=content, actor=actor,
+                        evidence=evidence or {"kind": "agent-inference"},
+                        patch=patch, session=session, expect_sha256=expect_sha256)
+        if "error" not in out:
+            out["channel"] = "proposal"
+        return out
     if "error" in out:
         return out
     return {"proposal": None, "path": f"{concept_id}.md", **out}

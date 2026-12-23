@@ -9,6 +9,8 @@ its `{"stored": true}`. Request ids, matching the answer and end of input are th
   client's answer, or for the review lock, would stop the loop that has to read that answer;
 * one time limit over sending AND waiting: the SDK's own covers only the waiting, so a client that
   stopped reading would hold the review lock for good;
+* the check for a cancelled call when the worker thread is done: the SDK has answered that call, and
+  a second answer is an AssertionError that ends the connection;
 * the exact check of the answer.
 """
 import inspect
@@ -17,6 +19,7 @@ from typing import Annotated, Any
 
 import anyio
 import anyio.from_thread
+import anyio.lowlevel
 import anyio.to_thread
 from mcp.types import Request
 from pydantic import Field, RootModel
@@ -26,7 +29,7 @@ from okfy import publication
 SCRATCH_ENV = "OKFY_PUBLICATION_SCRATCH"
 METHOD, COMMAND = "host/command", "okfy/publication-record"
 RECORD_SECONDS = 30
-_NEED_ATTEMPT = ("a direct change on this connection needs `attempt`, a fresh lowercase hyphenated "
+_NEED_ATTEMPT = ("a change on this connection needs `attempt`, a fresh lowercase hyphenated "
                  "UUID the host has stored; nothing was written")
 
 
@@ -65,6 +68,13 @@ def check_scratch(value: str, bundle_root: Path | None) -> Path:
     return path
 
 
+async def _in_worker(call):
+    try:
+        return await anyio.to_thread.run_sync(call)
+    finally:                            # also when `call` raised: that would be an answer too
+        await anyio.lowlevel.checkpoint_if_cancelled()
+
+
 def off_loop(mcp, scratch: Path, run, tool):
     """Register `tool` (its name, text and parameters) as an async twin that calls
     `run(host, **arguments)` in a worker thread. `run=None`: a tool that publishes nothing but
@@ -73,16 +83,18 @@ def off_loop(mcp, scratch: Path, run, tool):
 
     async def twin(**arguments):
         if run is None:
-            return await anyio.to_thread.run_sync(lambda: tool(**arguments))
+            return await _in_worker(lambda: tool(**arguments))
         host = StdioHost(arguments.pop("attempt", None), scratch, mcp.get_context().session)
-        return await anyio.to_thread.run_sync(lambda: run(host, **arguments))
+        return await _in_worker(lambda: run(host, **arguments))
 
     if run is not None:
         attempt = inspect.Parameter(
             "attempt", inspect.Parameter.KEYWORD_ONLY, default=None,
             annotation=Annotated[str | None, Field(
                 description="Set by the host: the fresh lowercase UUID it stored for this "
-                            "publication attempt. Required for a direct change.")])
+                            "publication attempt. Required: without one, and for a "
+                            "proposal-only concept, the call is refused and nothing is "
+                            "written or filed.")])
         signature = signature.replace(parameters=[*signature.parameters.values(), attempt])
     twin.__name__, twin.__doc__, twin.__signature__ = tool.__name__, tool.__doc__, signature
     mcp.tool()(twin)

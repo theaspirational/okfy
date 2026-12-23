@@ -27,7 +27,8 @@ direct writes are unchanged, and the MCP tools pass one only on a private host c
 
 With `OKFY_PUBLICATION_SCRATCH` set, `okfy_write` and `okfy_reorganize` take an `attempt` and publish
 by refs only after the client confirmed, on the same connection, that it stored the intent;
-`okfy_publication_recover` settles a stored one. Without the variable the tools are unchanged, and
+`okfy_publication_recover` settles a stored one, also after a cancelled call or a lost connection.
+No tool there files a proposal: `okfy_propose` is absent and a proposal-only write is refused. Without the variable the tools are unchanged, and
 `--http` refuses it. See [the adapter's README](adapters/mcp/README.md#private-publication-host-stdio).
 
 ### Every verb that commits waits its turn

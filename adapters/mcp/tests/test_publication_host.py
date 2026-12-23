@@ -8,6 +8,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 import uuid
 
 import pytest
@@ -151,13 +152,18 @@ def test_default_connection_has_no_host_surface(root):
 def test_private_connection_advertises(root):
     with Client(root) as c:
         tools = c.tools()
+        assert "okfy_propose" not in tools
         for name, tool in tools.items():
             hosted = name in ("okfy_write", "okfy_reorganize")
             assert ("attempt" in tool["inputSchema"]["properties"]) == hosted
             assert "attempt" not in tool["inputSchema"].get("required", [])
         assert tools["okfy_publication_recover"]["inputSchema"]["required"] == ["intent"]
         with Client(root, private=False) as plain:
-            for name, tool in plain.tools().items():
+            ordinary = plain.tools()
+            assert set(ordinary) - set(tools) == {"okfy_propose"}
+            for name, tool in ordinary.items():
+                if name == "okfy_propose":
+                    continue
                 assert tools[name]["description"] == tool["description"]
 
 
@@ -172,9 +178,7 @@ def test_publishes_after_the_answer_and_stays_responsive(root):
         assert (intent["attempt"], intent["operation_id"], intent["phase"]) == (
             attempt, operation, "intent")
         # Held: the lock is taken, nothing is published, and the connection still answers,
-        # even with a proposal and a second write waiting for that lock.
-        filed = c.start("okfy_propose", target_id="dna", action="flag", note="n", actor=ACTOR,
-                        flag_type="other")
+        # even with a second write waiting for that lock.
         second = c.start("okfy_write", **write(root, "notes/b", attempt=fresh()))
         assert "result" in c.wait(c.send("ping"))
         assert c.call("okfy_show", concept_id="notes/a")["sha256"] == sha(root, "notes/a")
@@ -191,7 +195,6 @@ def test_publishes_after_the_answer_and_stays_responsive(root):
         for _ in range(2):
             c.line({"id": c.request()["id"], **STORED})
         assert c.result(second)["outcome"] == "published"
-        assert c.result(filed)["effect"] == "filed"
 
 
 @pytest.mark.parametrize("answer", [
@@ -243,9 +246,85 @@ def test_no_attempt_no_direct_change(root):
             assert c.call("okfy_reorganize", action="delete", source="notes/a", actor=ACTOR,
                           bases={"notes/a": page}, operation_id=fresh(), **extra)["effect"] == "refused"
         assert refs(root) == before and sha(root, "notes/a") == page and not c.asked
-        filed = c.call("okfy_write", **write(root, "dna", content=(root / "dna.md").read_text() + "More."))
-        assert (filed["effect"], filed["channel"]) == ("filed", "proposal")
-        assert refs(root) == before
+
+
+def files(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*")
+            if p.is_file() and p.relative_to(root).parts[0] not in (".git", ".okfy-cache")}
+
+
+def test_private_connection_never_files_a_proposal(root):
+    text = (root / "dna.md").read_text() + "More."
+    with Client(root) as c:
+        before, attempt = (refs(root), files(root)), fresh()
+        # With a valid attempt and no operation_id this once filed `dna`, then `dna-2`.
+        for extra in ({"attempt": attempt}, {"attempt": attempt}, {}, {"attempt": "x"},
+                      {"attempt": fresh(), "operation_id": fresh()}):
+            out = c.call("okfy_write", **write(root, "dna", content=text, **extra))
+            assert out["effect"] == "refused" and "proposal" not in out
+            assert (out["error"] == "E_DIRECT_LANE") == (extra.get("attempt") not in (None, "x"))
+        for cid in ("proposals/x", "elsewhere/x"):
+            out = c.call("okfy_write", concept_id=cid, expect_sha256="absent", actor=ACTOR,
+                         content="New.", attempt=fresh())
+            assert out["effect"] == "refused"
+        assert c.wait(c.start("okfy_propose", target_id="dna", action="flag", note="n", actor=ACTOR,
+                              flag_type="other"))["result"]["isError"]
+        assert (refs(root), files(root)) == before and not c.asked
+    with Client(root, private=False) as c:
+        assert c.call("okfy_write", **write(root, "dna", content=text))["channel"] == "proposal"
+        assert c.call("okfy_propose", target_id="dna", action="flag", note="n", actor=ACTOR,
+                      flag_type="other")["effect"] == "filed"
+
+
+@pytest.mark.parametrize("stop", ["cancel", "eof"])
+def test_a_lost_call_after_the_intent_is_settled_by_recover(root, stop):
+    with Client(root) as c:
+        before = refs(root)
+        call = c.start("okfy_write", **write(root, attempt=fresh()))
+        asked = c.request()
+        c.line({"id": asked["id"], **STORED})
+        c.request()                     # refs have moved; this outcome is never answered
+        if stop == "eof":
+            c.proc.stdin.close()
+            c.proc.wait(timeout=15)
+        else:
+            c.line({"method": "notifications/cancelled", "params": {"requestId": call}})
+            assert c.wait(call)["error"]["message"] == "Request cancelled"
+            assert "result" in c.wait(c.send("ping"))
+    moved = refs(root)
+    assert moved != before
+    with Client(root) as c:
+        for _ in range(2):
+            out = c.call("okfy_publication_recover", intent=asked["params"]["intent"])
+            assert (out["outcome"], out["settlement"]) == ("published", "settled")
+        assert refs(root) == moved and not c.asked
+
+
+def test_cancelled_before_the_answer_never_publishes(root):
+    with Client(root) as c:
+        before = refs(root)
+        first = c.start("okfy_write", **write(root, attempt=fresh()))
+        asked = c.request()
+        # Waits for the lock and is then refused: a cancelled call that ends without a record.
+        second = c.start("okfy_write", **write(root, "notes/b", attempt=fresh(),
+                                               expect_sha256="0" * 64))
+        assert "result" in c.wait(c.send("ping"))
+        for call in (second, first):
+            c.line({"method": "notifications/cancelled", "params": {"requestId": call}})
+            assert c.wait(call)["error"]["message"] == "Request cancelled"
+        c.line({"id": asked["id"], **STORED})       # too late
+        out = c.call("okfy_publication_recover", intent=asked["params"]["intent"])
+        for _ in range(50):             # the cancelled calls may still hold the lock
+            if out["effect"] != "uncertain":
+                break
+            time.sleep(0.1)
+            out = c.call("okfy_publication_recover", intent=asked["params"]["intent"])
+        assert out["outcome"] == "not-published" and out["intent"]["phase"] == "fenced"
+        assert git(root, "rev-parse", "HEAD").strip() in before and not c.asked
+        third = c.start("okfy_write", **write(root, "notes/b", attempt=fresh()))
+        for _ in range(2):
+            c.line({"id": c.request()["id"], **STORED})
+        assert c.result(third)["outcome"] == "published"
 
 
 def test_reorganize_and_a_denied_outcome(root):

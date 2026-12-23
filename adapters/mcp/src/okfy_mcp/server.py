@@ -64,7 +64,8 @@ def build_server(path: Path, journal: Path | None = None,
 
     `publication_scratch` (private stdio only, `okfy_mcp.publication_host`):
     direct changes are published by refs, after the client on this connection
-    confirmed that it stored the intent, and never committed in place."""
+    confirmed that it stored the intent, and never committed in place. No tool there
+    files a proposal: `okfy_propose` is not registered, and `okfy_write` refuses."""
     target = Target(path)                       # validates now, fails fast
     scratch = None
     if publication_scratch is not None:
@@ -443,7 +444,7 @@ def build_server(path: Path, journal: Path | None = None,
             out.update(effect="filed", channel="proposal")
         return out
 
-    @mutation_tool()
+    @(mcp.tool() if scratch is None else lambda tool: tool)
     def okfy_propose(target_id: str, action: str, note: str,
                      actor: str | None = None,
                      content: str | None = None, evidence: dict | None = None,

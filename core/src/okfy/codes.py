@@ -106,7 +106,7 @@ CODES: dict[str, dict] = {
     "E_PUBLICATION_PENDING": {
         "kind": "error",
         "summary": "the index still holds pages as they were before the last published memory write; committing it would take that write back",
-        "way_out": "have the host run okfy.publication.recover with the stored intent of the attempt the message names; an earlier text staged on purpose needs a commit of its own (`git commit -- <page>`)",
+        "way_out": "if the attempt the message names is still outstanding in its host's record (phase intent or pending), have the host run okfy.publication.recover with that intent; if it was already settled, or the earlier text was staged on purpose, do not recover: commit that page by itself (`git commit -- <page>`) or unstage it",
     },
     "E_PUBLICATION_PREPARE": {
         "kind": "error",

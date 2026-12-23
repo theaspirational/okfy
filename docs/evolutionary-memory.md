@@ -251,12 +251,15 @@ If someone did restore it, its prefix check passes while the index still holds t
 the next commit of that index would take the published ones back. So the same verbs, and a new
 publication, also read the epoch: while its commit is on the branch and the index has one of that
 commit's paths exactly as in its parent, not as in HEAD, they refuse with
-`E_PUBLICATION_PENDING` before writing anything. The message names the attempt and the paths;
-`recover` with that attempt's intent settles it. Limits:
+`E_PUBLICATION_PENDING` before writing anything. The message names the attempt and the paths.
+If the host's record of that attempt is still outstanding (phase `intent` or `pending`), `recover`
+with it settles it. Limits:
 
 * A page you staged on purpose at exactly its text from before the last publication looks the same
-  to git, and is refused too. Nothing is changed; commit it by itself (`git commit -- <page>`; do
-  not run `recover`, which would move it forward). Other staged edits, unstaged
+  to git, and is refused too. Nothing is changed. Do not run `recover` for it: commit it by itself
+  (`git commit -- <page>`) or unstage it (`git restore --staged -- <page>`). `recover` leaves it
+  alone once the attempt is recorded as `settled` or `diverged`, but while the record still says
+  `intent` or `pending` it would move the page forward. Other staged edits, unstaged
   drafts and pages changed by a later commit do not count.
 * Only the index is compared. After `git reset` (index new, files still old) plus a restored
   ledger, a verb is not refused: one that writes a page that is still old commits it from that
@@ -289,17 +292,32 @@ record. The intent holds no page text:
 | `phase` | `intent`, then `settled`, `pending`, `diverged` or `fenced` |
 | `outcome` | `unknown`, `published` or `not-published` |
 
-**Afterwards**, with the stored intent and the original arguments through
-`evolution.write_request` or `evolution.reorganize_request`:
+**Afterwards**, with the latest intent the host stored:
 
-* `publication.status(bundle, intent, request)` changes nothing, not even an index refresh. It
+* `publication.status(bundle, intent, request=None)` changes nothing, not even an index refresh. It
   answers `committed` with `settlement`, `files` and `index` per path, `refused` with
   `outcome: "not-published"`, or `uncertain`.
-* `publication.recover(bundle, intent, request, host)` moves a published attempt's files forward,
-  or fences an attempt whose refs never moved. It never applies the operation and can be repeated.
+* `publication.recover(bundle, intent, request=None, host=None)` moves a published attempt's files
+  forward, or fences an attempt whose refs never moved. It never applies the operation and can be
+  repeated. Only an **outstanding** attempt is moved (recorded phase `intent` or `pending`). For a
+  closed one (`settled`, `diverged`, `fenced`) it only answers, as `status` does: an old version
+  found there is a later act of the owner, reported as `old` in a `diverged` settlement.
   Sending the write again instead only returns its receipt; it does not settle files.
 * `publication.operation_status(bundle, operation_id, request)` is for a host that lost the
   intent. It finds the receipt or answers `uncertain`.
+
+**Without the original request.** `request` is the original arguments through
+`evolution.write_request` or `evolution.reorganize_request`; pass it if you still have it, and
+another request is then refused. A host that restarted with only its stored intent leaves it out.
+OKFy then reads the changed pages and their bases from the receipts in the intent's own commit
+(`new`) and runs the same `Operation.verify`: operation trailer, the intent's `request` digest in
+every receipt, each page's old and new bytes, and the complete set of changed paths. The result
+must reproduce the stored `plan` exactly, so an intent altered in any field but `phase` and
+`outcome` is refused. The host's record is what is trusted here: this proves that commit and
+record belong together, not what the original arguments were. If git cannot read the commit or
+one of its objects (but see *Pruned objects* below), or the evidence is ambiguous, the answer is
+`uncertain` and nothing moves. An intent never allows sending the write again; that needs the
+original request. A record whose final `outcome` disagrees with the refs is `uncertain` as well.
 
 **When is "not published" a fact?** Not when the receipt is missing: a git process that outlived
 its writer could still move the refs. That child holds the review lock until it exits, so status
@@ -333,20 +351,37 @@ branch's **first-parent** history, and a commit that is only reachable is not th
   the owner. Writes without a host still work meanwhile. If the line cannot be restored, this
   version has no way to resume host writes in that repository.
 * *Pruned objects.* No ref names an unpublished commit or an earlier epoch, so `git gc` removes
-  them after its grace period (two weeks by default; `git prune --expire=now` at once). An intent
-  whose commit is gone stays `uncertain` for good, even if it was fenced; so does an attempt whose
-  epoch chain is gone. Recover soon and store the outcome. The same request may be sent again with
-  the same `operation_id` and a new attempt: at most one of them publishes.
+  them after its grace period (two weeks by default; `git prune --expire=now` at once). A missing
+  commit proves nothing by itself. `recover` still closes such an attempt as `not-published` when,
+  holding the review lock (so no writer or git child of one is left), it finds all of this:
+  1. git says the commit is absent, without any read error, and can read the base `old`;
+  2. the branch's complete history can be read commit by commit (not shallow or grafted; replace
+     refs and the commit-graph are not used), has `old` and does not have `new`. The branch may
+     have advanced by other commits;
+  3. the epoch is still the intent's `epoch.old`, or is this attempt's own fence, or its chain
+     shows that another attempt replaced `epoch.old`;
+  4. neither the branch's reflog names `new`, nor the committed or live ledger the operation;
+  5. in the first case of 3, the fence lands in one transaction that requires both refs to be
+     unchanged since they were read, and everything above is then read again.
+
+  No page, index entry or branch is touched. `status` makes the same checks but no fence, so it
+  says `uncertain` until `recover` ran. Otherwise the answer stays `uncertain` and says which it
+  is: `damaged` (there but unreadable, or a gap in the history), `missing prerequisite` (no base,
+  or a cut history), `mixed refs` or `contradictory evidence`. Without the commit the `plan` cannot
+  be recomputed; the record's `attempt`, `new` and `epoch` are still bound to each other, the rest
+  is taken as the host stored it. An attempt whose epoch chain is gone stays `uncertain`, so
+  recover soon and store the outcome. A host that still has the original request may send it again
+  with the same `operation_id` and a new attempt: at most one of them publishes.
 * *Hooks.* A process that a ref or index hook leaves in the background inherits the review lock.
   Until it exits, status and recover are `uncertain` and every verb that takes the lock waits.
 
 **External editors are not locked out.** OKFy compares a file and then replaces it by rename. An
 editor, or `okfy log`/`package`, that saves in the moment between loses that save. An editor
 that still has the old text open can also write it back over the new version later; status then
-shows `diverged`, or `old` if the bytes are exactly the old ones, and a `recover` in that last case
-replaces them. Close or reload open pages, and do not run `git commit` or start a merge by hand
-while a write is running or its settlement is pending: OKFy's verbs refuse then, plain git does
-not, and it would commit the old pages and ledger back.
+shows `diverged`, with the file as `old` if the bytes are exactly the old ones; a `recover` replaces
+those only while the attempt is still outstanding. Close or reload open pages, and do not run
+`git commit` or start a merge by hand while a write is running or its settlement is pending:
+OKFy's verbs refuse then, plain git does not, and it would commit the old pages and ledger back.
 
 **Differences from a commit in place.** Hooks run for the ref transaction in the live repository,
 but commit hooks (such as `post-commit`) do not: the commit is made in the clone with hooks off.

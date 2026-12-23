@@ -13,7 +13,12 @@ only then do the branch and the epoch ref `refs/okfy/epoch` move together; files
 forward. `publication.status` says what became of an attempt without changing anything, and
 `publication.recover` settles a published attempt or fences one that never moved the refs, so a
 late git child cannot publish it. Drafts, staged edits, proposals and later ledger rows are kept;
-mixed refs and other unclear states are held. A publication is refused while a merge is in
+mixed refs and other unclear states are held. Both need only the stored intent: without the original
+request the changed pages are read from the intent's commit and must match its request digest and
+plan. Only an outstanding attempt is moved; one recorded as settled, diverged or fenced is only
+reported, so a page its owner later put back stays. If git has pruned the commit of an attempt,
+`recover` closes it as not published only when the refs and the branch's complete history prove
+that; a missing commit alone is held. A publication is refused while a merge is in
 progress, and status says `diverged` when a later commit dropped its receipts. Without `host`
 direct writes are unchanged, and the MCP tools do not pass one yet.
 `scripts/publication-harness.py` interrupts real writers to check this. See [evolutionary memory](docs/evolutionary-memory.md#publishing-by-git-refs-host).
@@ -29,7 +34,8 @@ publication committed the old pages back and dropped its receipts.
 They, review decisions, direct writes and new publications also refuse, with the new
 `E_PUBLICATION_PENDING`, while the index still holds pages from before the last published write.
 That is what restoring only `meta/memory.jsonl` by hand leaves; the ledger refusal used to suggest
-it and now names `publication.recover` first.
+it and now names `publication.recover` first. The new refusal says when not to recover: for an
+attempt that was already settled, or an earlier text staged on purpose.
 
 ### `okfy_reorganize` can delete a page
 

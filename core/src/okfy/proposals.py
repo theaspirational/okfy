@@ -282,10 +282,13 @@ def _refuse_if_ledger_rewritten(bundle: Bundle, *relpaths: str) -> None:
                 f"E_PUBLICATION_PENDING: the index still has {', '.join(stale)} as "
                 f"before the published commit {last['commit']} (attempt "
                 f"{last['attempt']}), and a commit now would take that back — "
-                "refused before anything is written or committed. Have the host "
-                "run okfy.publication.recover with that attempt's stored intent, "
-                "then try again. Only if you staged a page's earlier text on "
-                "purpose, commit that page yourself first (`git commit -- <page>`)")
+                "refused before anything is written or committed. If the host's "
+                "stored intent for that attempt is still outstanding (phase intent "
+                "or pending) and nobody staged the earlier text on purpose, have the "
+                "host run okfy.publication.recover with it, then try again. If the "
+                "attempt was already settled, or the earlier text is a deliberate "
+                "undo, do not recover: commit that page yourself (`git commit -- "
+                "<page>`), or unstage it (`git restore --staged -- <page>`)")
 
 
 def one_writer(verb):

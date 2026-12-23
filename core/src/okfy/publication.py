@@ -15,7 +15,12 @@ What is new, and why git or OKFy does not already do it:
   good, which is the only way "not published" becomes a fact. It holds the last
   attempt only, is replaced each time and is not a journal;
 * the prefix rule for `meta/memory.jsonl` and `log.md`, whose uncommitted later
-  appends must survive a refresh (git would call the file dirty and stop).
+  appends must survive a refresh (git would call the file dirty and stop);
+* `_receipt_bases`, which reads an operation's operands back from its commit when the caller no
+  longer has the request. git knows changed paths, not which receipt claims them; `Operation.verify`
+  and the intent's `plan` digest then check the answer, so it adds no proof of its own;
+* `_prove_not_landed`, for an attempt whose commit git has pruned. git can say an object is missing
+  but not why, so the answer has to come from the refs and the branch's complete history.
 
 The caller keeps the intent (see `Host`). OKFy stores no copy of it, and it holds
 lengths and hashes, never file contents. See docs/evolutionary-memory.md.
@@ -40,6 +45,13 @@ EPOCH = "refs/okfy/epoch"
 LOG = "log.md"
 UUID_RE = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 _OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+# Each phase and the only outcome recorded with it.
+_PHASES = {"intent": "unknown", "pending": "published", "settled": "published",
+           "diverged": "published", "fenced": "not-published"}
+# Outstanding: a refresh may still be due. In the other phases every path had left its old version
+# or was somebody else's, so an old version seen later was put there on purpose.
+_OUTSTANDING = ("intent", "pending")
 _FIXED = ("version", "attempt", "operation_id", "request", "ref", "old", "new", "epoch",
           "memory", "log")
 
@@ -120,10 +132,55 @@ def _transaction(bundle, lock, message, *lines):
 
 
 def _position(bundle, op, intent):
+    """What refs and receipt say, unless the host already recorded a different final outcome."""
+    position = _observed_position(bundle, op, intent)
+    if intent["outcome"] not in ("unknown", position):
+        raise Held(f"the intent was recorded as {intent['outcome']}, but the refs now say {position}")
+    return position
+
+
+def _prove_not_landed(bundle, op, intent, main, tip):
+    """For an intent whose commit git could not read. That alone proves nothing: raise Held unless
+    the object is simply absent and the branch, read completely, never had it. The epoch, which the
+    caller looks at next, then says whether the attempt still could land."""
+    new, old = intent["new"], intent["old"]
+    if main == new:
+        raise Held("damaged: branch and epoch say published, but git cannot read the commit"
+                   if tip == intent["epoch"]["new"] else
+                   "mixed refs: the branch names the intent's commit, which git cannot read, and the "
+                   "epoch does not say published")
+    # git reports an absent object on stdout only; a corrupt or unreadable one also on stderr.
+    probe = run_git(bundle.root, "cat-file", "--batch-check", input=f"{new}\n{old}\n".encode(),
+                    capture_output=True)
+    said = probe.stdout.decode().splitlines()
+    if probe.returncode or probe.stderr or len(said) != 2 or said[0] != f"{new} missing":
+        raise Held("damaged: git has the intent's commit, or a part of it, but cannot read it")
+    if not said[1].startswith(f"{old} commit "):
+        raise Held("missing prerequisite: git cannot read the commit the attempt was based on")
+    # Every commit really read: no shortcut, substitute or cut that could hide a gap.
+    if any(os.path.lexists(bundle.root / ".git" / rel) for rel in ("shallow", "info/grafts")):
+        raise Held("missing prerequisite: the branch's history is cut (shallow or grafted)")
+    walk = run_git(bundle.root, "--no-replace-objects", "-c", "core.commitGraph=false", "rev-list",
+                   main, capture_output=True)
+    history = walk.stdout.decode("ascii").split()
+    if walk.returncode or walk.stderr or new in history:
+        raise Held("damaged: git cannot read the branch's complete history, which may hold the commit")
+    if old not in history:
+        raise Held("the branch's history no longer has the commit the attempt was based on")
+    log, live = bundle.root / ".git/logs" / intent["ref"], bundle.root / memory.MEMORY_FILE
+    traces = ((log, new), (live, op.id))
+    if op.id.encode() in (blob(bundle, main, memory.MEMORY_FILE) or b"") or any(
+            path.exists() and text.encode() in path.read_bytes() for path, text in traces):
+        raise Held("contradictory evidence: the reflog or a ledger names this commit or operation")
+
+
+def _observed_position(bundle, op, intent):
     """`published`, `not-published` or `unresolved`, from refs and receipt; anything else is Held."""
     if _branch(bundle) != intent["ref"]:
         raise Held("HEAD names another branch than the intent")
     main, tip = _ref(bundle, intent["ref"]), _ref(bundle, EPOCH)
+    if op.result:       # set by `_bind` only: the commit could not be read and verified
+        _prove_not_landed(bundle, op, intent, main, tip)
     receipts = op.receipts(main)
     landed = intent["new"] in receipts
     if landed and len(receipts) != 1:
@@ -146,7 +203,10 @@ def _position(bundle, op, intent):
                        "lacks the commit")
         if tip == fenced:
             return "not-published"
-        tip = _read_epoch(bundle, tip)["epoch"]
+        record = _read_epoch(bundle, tip)
+        if record["attempt"] == intent["attempt"]:
+            raise Held("contradictory evidence: the epoch names this attempt with another commit")
+        tip = record["epoch"]
         if tip == intent["epoch"]["old"]:
             return "not-published"      # another attempt took the epoch this one required
     raise Held("the epoch history does not reach this attempt")
@@ -249,7 +309,8 @@ def _settlement(bundle, op, intent):
     files = {rel: _file_plan(bundle, intent, rel, main)[0] for rel in _paths(op)}
     index = {rel: _index_state(bundle, intent, rel, main) for rel in _paths(op)}
     seen = {*files.values(), *index.values()}
-    return {"settlement": "pending" if "old" in seen else "diverged" if seen & {"diverged", "lost"}
+    due = "old" in seen and intent["phase"] in _OUTSTANDING
+    return {"settlement": "pending" if due else "diverged" if seen & {"old", "diverged", "lost"}
             else "settled", "files": files, "index": index}
 
 
@@ -309,7 +370,8 @@ def _settle(bundle, lock, op, intent):
 def _held(op, intent, reason):
     return {"error": "E_MEMORY_UNCERTAIN", "effect": "uncertain", "operation_id": op.id,
             "message": reason, "outcome": "unknown", "intent": intent,
-            "way_out": "keep the intent; ask for the status again, then recover. Do not write the "
+            "way_out": op.result.get("way_out") or
+                       "keep the intent; ask for the status again, then recover. Do not write the "
                        "same change under a new operation_id and do not remove git lock files or "
                        "refs to get past this"}
 
@@ -336,19 +398,21 @@ def _outcome(bundle, op, intent, position):
 
 
 def _resolve(bundle, lock, op, intent):
-    """Under the lock: settle a published attempt, fence an unresolved one, or hold."""
+    """Under the lock: settle a published attempt that is outstanding, fence an unresolved one, or
+    hold. An attempt recorded as closed is only looked at."""
     try:
+        main = _ref(bundle, intent["ref"])      # before the decision, so the fence can hold it to that
         position = _position(bundle, op, intent)
         if position == "unresolved":
             fence = _epoch_oid(bundle, intent, "not-published", write=True)
             _transaction(bundle, lock, f"okfy fence {intent['attempt']}",
                          f"update {EPOCH} {fence} {intent['epoch']['old']}",
-                         f"verify {intent['ref']} {_ref(bundle, intent['ref'])}")
+                         f"verify {intent['ref']} {main}")
             position = _position(bundle, op, intent)
             if position == "unresolved":
                 return _held(op, intent, "the attempt could not be fenced; another git process or "
                                          "a leftover ref lock is in the way")
-        if position == "published":
+        if position == "published" and intent["phase"] in _OUTSTANDING:
             _settle(bundle, lock, op, intent)
         return _outcome(bundle, op, intent, position)
     except Exception as exc:
@@ -507,48 +571,69 @@ def _plan(intent, evidence):
                               "bases": evidence["bases"], "versions": evidence["versions"]}))
 
 
+def _receipt_bases(bundle, intent):
+    """The operands and bases the intent's commit claims for its operation. Only a claim: `verify`
+    compares it with the blobs and changed paths, and `plan` with what the host stored."""
+    new, bases = intent["new"], {}
+    old = blob(bundle, f"{new}^", memory.MEMORY_FILE) or b""
+    for row in _rows((blob(bundle, new, memory.MEMORY_FILE) or b"")[len(old):]):
+        receipt, cid = row.get("receipt"), row.get("target")
+        if isinstance(receipt, dict) and receipt.get("id") == intent["operation_id"]:
+            if not isinstance(cid, str):
+                refuse("malformed receipt")
+            bases[cid] = row.get("base_sha256") or p.ABSENT
+    return bases
+
+
 def _bind(bundle, intent, request):
-    """The operation this intent and request describe, after checking that they agree. Its `result`
-    is the held answer when git can no longer read the commit that check needs."""
+    """The operation this intent describes, after checking it against the request, if there is one,
+    and against its commit. When git cannot read that commit, `result` holds what to say unless
+    `_prove_not_landed` finds more; nothing may then be taken from the commit or its operands."""
     try:
         oids = [intent["old"], intent["new"], *intent["epoch"].values()]
         ok = (intent["version"] == 1 and set(intent) == {*_FIXED, "plan", "phase", "outcome"}
               and set(intent["epoch"]) == {"old", "new"} and all(_OID.fullmatch(o) for o in oids)
-              and UUID_RE.fullmatch(intent["attempt"]) and intent["ref"].startswith("refs/heads/"))
+              and UUID_RE.fullmatch(intent["attempt"]) and UUID_RE.fullmatch(intent["operation_id"])
+              and _SHA256.fullmatch(intent["request"])
+              and _PHASES.get(intent["phase"]) == intent["outcome"] and intent["ref"].startswith("refs/heads/"))
     except (KeyError, TypeError, AttributeError):
         ok = False
     if not ok:
         refuse("not a publication intent this version wrote")
-    op = Operation(bundle, checked_direct_policy(bundle), intent["operation_id"], request, probe=False)
-    if op.request != intent["request"]:
+    op = Operation(bundle, checked_direct_policy(bundle), intent["operation_id"],
+                   {"bases": {}} if request is None else request, probe=False)
+    if request is None:
+        op.request = intent["request"]      # `verify` holds every receipt to it
+    elif op.request != intent["request"]:
         refuse("the request is not the one this intent was made for")
     if _epoch_oid(bundle, intent, "published") != intent["epoch"]["new"]:
         refuse("the intent does not match its commit")
     try:
+        if request is None:
+            op.expected = _receipt_bases(bundle, intent)
         evidence = op.verify(intent["new"])
     except ValueError as exc:
         if not isinstance(exc.__cause__, (OSError, subprocess.CalledProcessError)):
             raise           # read, and it says something else
         # No ref names an unpublished commit, so git may prune it.
-        op.result = {**_held(op, intent, "git cannot read the intent's commit (pruned?), so the "
-                                         "intent cannot be checked"),
-                     "way_out": "keep the intent. The same request may be sent again with the SAME "
-                                "operation_id and a new attempt: at most one of them publishes"}
+        op.result = {"way_out": "keep the intent. A host that still has the original request may send "
+                                "it again with the SAME operation_id and a new attempt: at most "
+                                "one of them publishes. Do not rebuild a request from the intent"}
         return op
     if _plan(intent, evidence) != intent["plan"]:
         refuse("the intent does not match its commit")
     return op
 
 
-def status(bundle, intent, request):
+def status(bundle, intent, request=None):
     """What became of an attempt, without changing anything: no lock file, index refresh or ref.
 
     `effect` is `committed` (with `settlement`, `files` and `index`), `refused` (proven not
-    published) or `uncertain`. `request` is what `evolution.write_request` or
-    `reorganize_request` returns for the original arguments."""
+    published) or `uncertain`. `intent` is what the Host stored and is trusted as that. `request`
+    is what `evolution.write_request` or `reorganize_request` returns for the original arguments;
+    a caller that still has them should pass it. Without it, the operands are read from the
+    intent's commit and must match the intent's request digest and `plan` exactly."""
     op = _bind(bundle, intent, request)
-    if op.result:
-        return op.result
     try:
         fd = os.open(index_path(bundle).parent / "review.lock", os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -573,13 +658,17 @@ def operation_status(bundle, operation_id, request):
     return op.result or op.uncertain("no committed receipt; that alone does not prove no effect")
 
 
-def recover(bundle, intent, request, host=None):
+def recover(bundle, intent, request=None, host=None):
     """Finish what `status` found: settle a published attempt forward, or fence one that never
-    moved the refs so that it cannot any more. Safe to repeat; never applies the operation."""
+    moved the refs so that it cannot any more. Safe to repeat; never applies the operation.
+
+    Only for an outstanding attempt (recorded phase `intent` or `pending`). Any other is answered
+    like `status`: an old version it finds is a later act of the owner, and stays. So pass the
+    latest intent the Host stored. `request` as for `status`."""
     op = _bind(bundle, intent, request)
     try:
         with p.review_lock(bundle, direct=True, wait=False) as lock:
-            out = op.result or _resolve(bundle, lock, op, intent)
+            out = _resolve(bundle, lock, op, intent)
     except BlockingIOError:
         out = _held(op, intent, "a writer, or a git child that outlived one, still holds the review lock")
     return _record(host, out) if host is not None else out

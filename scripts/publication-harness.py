@@ -7,7 +7,7 @@ Standard library and git only (plus okfy's own PyYAML); needs no install and no 
 bundle, page and actor is fictional and built below the scratch directory. Writers run as separate
 processes through the public functions (`write_direct`, `reorganize`, `publication.*`) and are
 stopped with SIGKILL while a real git hook holds the git child at a known point. Nothing is
-patched, and no check removes a lock, ref or file to make a recovery succeed. The mixed-refs case
+patched (one check adds an owner's commit at a point no hook reaches), and no check removes a lock, ref or file to make a recovery succeed. The mixed-refs case
 needs strace to stop git between two renames; without it, it is reported as SKIP.
 """
 import argparse
@@ -103,6 +103,17 @@ def writer(base, call, attempt, mode):
     print(json.dumps({**out, "applied": applied}))
 
 
+def cold(verb, base, attempt):
+    """The restarted host: no arguments of the write, only its record. It must not apply anything."""
+    def never(*args, **kw):
+        raise AssertionError("replayed")
+    evolution.Operation.apply = publication.publish = never
+    base, host = Path(base), FileHost(Path(base), attempt)
+    bundle, intent = Bundle(base / "bundle"), json.loads(host.file.read_text())
+    print(json.dumps(publication.status(bundle, intent) if verb == "status"
+                     else publication.recover(bundle, intent, host=host)))
+
+
 HOOK = """#!/bin/sh
 # Hold git at one point ({point}) until the check says go.
 {when}
@@ -192,12 +203,22 @@ class Case:
     def status(self, attempt, call):
         before = self.snapshot()
         out = publication.status(self.bundle, self.intent(attempt), self.request(call))
+        assert publication.status(self.bundle, self.intent(attempt)) == out, "differs without the request"
         assert self.snapshot() == before, "status changed the bundle"
         return out
 
     def recover(self, attempt, call):
         return publication.recover(self.bundle, self.intent(attempt), self.request(call),
                                    FileHost(self.base, attempt))
+
+    def cold(self, verb, attempt):
+        """A new process that gets the bundle and the stored intent and nothing else."""
+        before = self.snapshot()
+        done = subprocess.run([sys.executable, str(HERE), "--cold", verb, str(self.base), attempt],
+                              capture_output=True, text=True, timeout=60, check=True)
+        if verb == "status":
+            assert self.snapshot() == before, "status changed the bundle"
+        return json.loads(done.stdout)
 
     @contextlib.contextmanager
     def held_at(self, hook, when, call):
@@ -537,6 +558,140 @@ def intent_is_bound(case):
         assert case.recover(attempt, call)["files"][LEDGER] == "diverged" and case.read(LEDGER) == cut
 
 
+def cold_restart_before_refs(case):
+    """Killed before the refs; the host restarts with its record only, and fences the attempt."""
+    call, before, tree = case.move(), case.refs(), case.git("status", "--porcelain")
+    _, attempt = case.run(call, "die")
+    intent = case.intent(attempt)
+    out = case.cold("status", attempt)
+    assert out["effect"] == "uncertain" and "recover" in out["message"], out
+    for _ in range(2):
+        out = case.cold("recover", attempt)
+        assert (out["outcome"], out["receipts"], out["recorded"]) == ("not-published", [], True), out
+    assert case.intent(attempt)["phase"] == "fenced"
+    assert case.refs()[0] == before[0] and case.git("status", "--porcelain") == tree
+    late = "\n".join(("start", f"update {publication.EPOCH} {intent['epoch']['new']} {intent['epoch']['old']}",
+                      f"update refs/heads/main {intent['new']} {intent['old']}", "commit", ""))
+    fenced = case.refs()
+    assert subprocess.run(["git", "-C", str(case.root), "update-ref", "--stdin"], input=late.encode(),
+                          capture_output=True).returncode != 0
+    assert case.refs() == fenced
+    # A final record the refs contradict is held, not acted on.
+    case.git("update-ref", "-d", publication.EPOCH)
+    refs = case.refs()
+    for out in (case.cold("status", attempt), case.cold("recover", attempt)):
+        assert out["effect"] == "uncertain" and "recorded as not-published" in out["message"], out
+    assert case.refs() == refs
+
+
+def cold_restart_after_refs(case):
+    """Every ordinary operation, killed after the refs: settled from the record alone."""
+    def write(cid, base, text):
+        return dict(concept_id=cid, expect_sha256=base, text=text, actor=ACTOR)
+
+    def reorganize(action, source, destination, *also):
+        bases = {cid: case.sha(cid) for cid in (source, destination, *also) if cid}
+        if action == "delete":
+            bases.pop(destination, None)
+        return dict(action=action, source=source, destination=destination, bases=bases, actor=ACTOR)
+
+    steps = (lambda: write("notes/w", "absent", "Fictional."),
+             lambda: write("notes/w", case.sha("notes/w"), "Fictional, again."),
+             case.split,
+             lambda: reorganize("move", B, "notes/moved", A),
+             lambda: reorganize("merge", C, "notes/w", A),
+             lambda: reorganize("delete", "notes/moved", "notes/w", A),
+             lambda: reorganize("delete", "notes/free", None))
+    for number, step in enumerate(steps):
+        case.propose(f"Step {number}")          # a pending row rides along in the commit
+        call = {"operation_id": str(uuid.uuid4()), **step()}
+        attempt = published_then_killed(case, call)
+        main, warm = case.rev(), case.status(attempt, call)
+        assert case.intent(attempt)["phase"] == "intent" and case.cold("status", attempt) == warm
+        out = case.cold("recover", attempt)
+        assert (out["outcome"], out["settlement"], out["commit"]) == ("published", "settled", main), out
+        assert out["bases"] == case.status(attempt, call)["bases"] and case.rev() == main
+        assert case.intent(attempt)["phase"] == "settled"
+        changed = case.git("diff", "--name-only", "HEAD", "--", ".", ":!" + LEDGER)
+        assert not changed and not case.git("diff", "--cached", "--name-only"), changed
+
+
+def altered_intent_is_refused_cold(case):
+    """Without a request, every field the plan covers is still checked, before and after the refs."""
+    in_place = str(uuid.uuid4())
+    done = proposals.write_direct(case.bundle, "notes/in-place", actor=ACTOR, expect_sha256="absent",
+                                  text="In place.", operation_id=in_place)
+    receipt = json.loads(case.git("show", f"HEAD:{LEDGER}").splitlines()[-1])["receipt"]
+
+    def all_refused(attempt):
+        intent, other = case.intent(attempt), str(uuid.uuid4())
+
+        def rebound(**changed):
+            """Altered, with the epoch made to match again; only the commit and plan can tell."""
+            new = {**intent, **changed}
+            oid = publication._epoch_oid(case.bundle, new, "published")
+            return {**new, "epoch": {**new["epoch"], "new": oid}}
+        altered = [{**intent, key: value} for key, value in (
+            ("version", 2), ("version", True), ("attempt", other), ("operation_id", other),
+            ("operation_id", None), ("request", "0" * 64), ("request", None), ("ref", "refs/heads/side"),
+            ("old", intent["new"]), ("new", intent["old"]), ("plan", "0" * 64), ("phase", "done"),
+            ("phase", "settled" if intent["phase"] == "intent" else "intent"), ("outcome", "not-published"),
+            ("epoch", {**intent["epoch"], "old": "1" * 40}), ("extra", 1),
+            *((key, {**intent[key], field: value}) for key in ("memory", "log")
+              for field, value in (("length", 0), ("sha256", "0" * 64))))]
+        altered += [{k: v for k, v in intent.items() if k != key} for key in intent]
+        altered += [rebound(attempt=other), rebound(new=intent["old"]), rebound(new=done["commit"]),
+                    rebound(new=done["commit"], operation_id=in_place),
+                    rebound(new=done["commit"], operation_id=in_place, request=receipt["request"]), {}]
+        before, refs = case.snapshot(), case.refs()
+        for changed in altered:
+            for ask in (publication.status, publication.recover):
+                try:
+                    out = ask(case.bundle, changed)
+                except ValueError:
+                    continue
+                raise AssertionError(f"answered an altered intent: {changed} {out}")
+        assert case.snapshot() == before and case.refs() == refs
+
+    call = case.split()
+    _, attempt = case.run(call, "die")
+    all_refused(attempt)
+    assert case.cold("recover", attempt)["outcome"] == "not-published"
+    attempt = published_then_killed(case, call)
+    all_refused(attempt)
+    assert case.cold("recover", attempt)["settlement"] == "settled"
+    all_refused(attempt)
+    # The write in place is what it was: a receipt to find by request, a replay, no attempt.
+    asked = evolution.write_request("notes/in-place", base="absent", actor=ACTOR, text="In place.")
+    assert publication.operation_status(case.bundle, in_place, asked)["commit"] == done["commit"]
+
+
+def cold_evidence_missing_or_ambiguous(case):
+    """One object of the commit is gone, or a second commit claims the operation: held."""
+    call = case.move()
+    attempt = published_then_killed(case, call)
+
+    def held(reason):
+        before, refs = case.snapshot(), case.refs()
+        for out in (case.cold("status", attempt), publication.recover(case.bundle, case.intent(attempt))):
+            assert out["effect"] == "uncertain" and reason in out["message"], out
+        assert case.snapshot() == before and case.refs() == refs
+
+    for name in (f"HEAD:{LEDGER}", f"HEAD:{C}.md", "HEAD^{tree}", f"HEAD^:{A}.md"):
+        oid = case.rev(name)
+        loose = case.root / ".git/objects" / oid[:2] / oid[2:]
+        aside = case.base / "aside"
+        loose.rename(aside)
+        held("damaged")
+        aside.rename(loose)
+    assert case.cold("status", attempt)["settlement"] == "pending"
+    main = case.rev()
+    case.git("commit", "-q", "--allow-empty", "--only", "-m", f"copy\n\nOkfy-Operation: {call['operation_id']}")
+    held("ambiguous receipt history")
+    case.git("update-ref", "refs/heads/main", main)
+    assert case.cold("recover", attempt)["settlement"] == "settled"
+
+
 def published_then_killed(case, call):
     """The state both blockers start from: the refs have moved, no file has."""
     with case.held_at("reference-transaction", on_refs("committed"), call) as (child, attempt, _):
@@ -726,7 +881,8 @@ def settled_publication_blocks_nothing(case):
 
     call.update(expect_sha256=case.sha(B), operation_id=str(uuid.uuid4()))
     old = page.read_bytes()
-    assert case.run(call)[0]["settlement"] == "settled"
+    out, attempt = case.run(call)
+    assert out["settlement"] == "settled"
     page.write_bytes(old)
     case.git("add", f"{B}.md")
     before = case.snapshot()
@@ -735,7 +891,13 @@ def settled_publication_blocks_nothing(case):
         raise AssertionError("an old page in the index was committed")
     except ValueError as exc:
         assert "E_PUBLICATION_PENDING" in str(exc) and f"{B}.md" in str(exc), exc
+        assert "do not recover" in str(exc) and "deliberate undo" in str(exc), exc
     assert case.snapshot() == before
+    # The attempt is settled, so recover does not take the undo away, however often it is asked.
+    for _ in range(2):
+        for out in (case.recover(attempt, call), case.cold("recover", attempt), case.status(attempt, call)):
+            assert (out["settlement"], out["index"][f"{B}.md"]) == ("diverged", "old"), out
+        assert case.snapshot() == before and case.intent(attempt)["phase"] == "diverged"
     case.git("commit", "-qm", "owner takes it back", "--", f"{B}.md")
     add()
     assert case.git("show", f"HEAD:{B}.md") == old
@@ -829,38 +991,188 @@ def unresolved_merge_refuses(case):
     assert out["effect"] == "committed" and out["settlement"] == "settled", out
 
 
-def pruned_attempt_is_held(case):
-    """git prunes the commit of an attempt that did not publish, before and after its fence."""
-    def held(attempt):
-        case.git("prune", "--expire=now")
-        assert not case.rev(case.intent(attempt)["new"] + "^{commit}")
-        before, refs = case.snapshot(), case.refs()
-        for out in (case.status(attempt, call), publication.recover(
-                case.bundle, case.intent(attempt), case.request(call))):
-            assert (out["effect"], out["outcome"]) == ("uncertain", "unknown"), out
-            assert "cannot read" in out["message"] and "SAME" in out["way_out"], out
-        assert case.snapshot() == before and case.refs() == refs
-        # What can still be checked is checked.
-        for changed, asked in ((case.intent(attempt), {**case.request(call), "actor": "other/1"}),
-                               ({**case.intent(attempt), "attempt": str(uuid.uuid4())}, case.request(call))):
-            try:
-                publication.status(case.bundle, changed, asked)
-            except ValueError:
-                continue
-            raise AssertionError("answered a request it cannot verify")
+def prune(case, attempt):
+    case.git("prune", "--expire=now")
+    assert not case.rev(case.intent(attempt)["new"] + "^{commit}")
 
+
+def held_cold(case, attempt, reason):
+    """Status and recover both hold for this reason and change nothing."""
+    before, refs = case.snapshot(), case.refs()
+    for out in (case.cold("status", attempt), publication.recover(case.bundle, case.intent(attempt))):
+        assert (out["effect"], out["outcome"]) == ("uncertain", "unknown"), out
+        assert reason in out["message"], (reason, out)
+    assert case.snapshot() == before and case.refs() == refs
+
+
+def other_write(case, **more):
+    return dict(concept_id=f"notes/{uuid.uuid4().hex}", expect_sha256="absent", text="Other.",
+                actor=ACTOR, operation_id=str(uuid.uuid4()), **more)
+
+
+def pruned_attempt_is_closed_by_refs(case):
+    """git pruned the commit of an attempt that did not publish. Unmoved refs, or its own fence,
+    or another attempt in its place, prove that; the missing commit does not."""
     call = case.split()
-    _, unknown = case.run(call, "die")
-    held(unknown)
-    _, fenced = case.run(call, "die")
-    assert case.recover(fenced, call)["outcome"] == "not-published"
-    held(fenced)
-    # The advice given: same request and operation_id, new attempt. It lands once.
+
+    def closed(attempt):
+        main, tree = case.rev(), case.git("status", "--porcelain")
+        for _ in range(2):
+            out = case.cold("recover", attempt)
+            assert (out["outcome"], out["receipts"], out["recorded"]) == ("not-published", [], True), out
+        assert case.status(attempt, call)["outcome"] == "not-published"
+        assert case.intent(attempt)["phase"] == "fenced"
+        assert case.rev() == main and case.git("status", "--porcelain") == tree     # nothing overlaid
+
+    _, first = case.run(call, "die")
+    prune(case, first)
+    out = case.cold("status", first)
+    assert out["effect"] == "uncertain" and "recover() settles" in out["message"], out
+    assert "SAME" in out["way_out"]
+    # What can still be checked is checked.
+    for changed, asked in ((case.intent(first), {**case.request(call), "actor": "other/1"}),
+                           ({**case.intent(first), "attempt": str(uuid.uuid4())}, None)):
+        try:
+            publication.recover(case.bundle, changed, asked)
+        except ValueError:
+            continue
+        raise AssertionError("answered a request it cannot verify")
+    # A leftover lock of a killed git: the fence cannot be made, so nothing is concluded.
+    lock = case.root / ".git/refs/heads/main.lock"
+    lock.touch()
+    out = case.cold("recover", first)
+    assert out["effect"] == "uncertain" and "could not be fenced" in out["message"], out
+    lock.unlink()
+    closed(first)
+    prune(case, first)          # its fence is what the epoch ref names, so it stays
+    closed(first)
+    # The branch went on without it: by an owner's commit, a write in place and a merge.
+    _, advanced = case.run(call, "die")
+    case.git("commit", "-q", "--allow-empty", "--only", "-m", "owner")
+    write = other_write(case)
+    assert proposals.write_direct(case.bundle, write.pop("concept_id"), **write)["effect"] == "committed"
+    case.git("checkout", "-qb", "side", "HEAD^")
+    case.git("commit", "-q", "--allow-empty", "-m", "side")
+    case.git("checkout", "-q", "main")
+    case.git("merge", "-q", "--no-ff", "-m", "merged", "side")
+    prune(case, advanced)
+    closed(advanced)
+    # Another attempt took its epoch.
+    _, overtaken = case.run(call, "die")
+    assert case.run(other_write(case))[0]["effect"] == "committed"
+    prune(case, overtaken)
+    closed(overtaken)
+    # The advice given: the original request, the same operation_id, a new attempt. It lands once.
     out, _ = case.run(call)
     assert out["effect"] == "committed" and out["settlement"] == "settled", out
     again, _ = case.run(call)
     assert again["replayed"] and again["commit"] == out["commit"]
-    held(unknown)
+    # The operation is on the branch now, so a commit that is gone may have been a copy of it.
+    held_cold(case, overtaken, "contradictory evidence")
+
+
+def missing_commit_proves_nothing(case):
+    """Published, mixed, damaged or incomplete: a commit that cannot be read is never enough."""
+    count = iter(range(99))
+
+    def fresh():
+        other = Case(case.base / f"other{next(count)}")
+        return other, other.split()
+
+    def loose(other, name):
+        oid = other.rev(name)
+        return other.root / ".git/objects" / oid[:2] / oid[2:]
+
+    # Published, with or without a later commit, then the commit is lost; a commit-graph still
+    # lists it, so a walk that trusts the graph would succeed.
+    other, call = fresh()
+    attempt = published_then_killed(other, call)
+    new = loose(other, "HEAD")
+    aside = other.base / "aside"
+    new.rename(aside)
+    held_cold(other, attempt, "damaged: branch and epoch say published")
+    aside.rename(new)
+    other.git("commit", "-q", "--allow-empty", "--only", "-m", "owner")
+    other.git("commit-graph", "write", "--reachable")
+    new.rename(aside)
+    held_cold(other, attempt, "damaged: git cannot read the branch's complete history")
+    # The same with the epoch put back by hand: the branch alone must still tell.
+    intent = other.intent(attempt)
+    other.git("update-ref", "-d", publication.EPOCH)
+    assert intent["epoch"]["old"].strip("0") == ""
+    held_cold(other, attempt, "damaged: git cannot read the branch's complete history")
+    # Reset away as well: only the branch's reflog remembers.
+    other.git("update-ref", "refs/heads/main", intent["old"])
+    held_cold(other, attempt, "contradictory evidence")
+
+    # Mixed refs, each half.
+    other, call = fresh()
+    _, attempt = other.run(call, "die")
+    intent = other.intent(attempt)
+    new, aside = loose(other, intent["new"]), other.base / "aside"
+    other.git("update-ref", "refs/heads/main", intent["new"])
+    new.rename(aside)
+    held_cold(other, attempt, "mixed refs: the branch names")
+    aside.rename(new)
+    other, call = fresh()
+    _, attempt = other.run(call, "die")
+    other.git("update-ref", publication.EPOCH, other.intent(attempt)["epoch"]["new"])
+    prune(other, attempt)
+    held_cold(other, attempt, "mixed refs: the epoch says published")
+
+    # Present but corrupt; a missing base; a cut history; the operation in place under the same id.
+    other, call = fresh()
+    _, attempt = other.run(call, "die")
+    new = loose(other, other.intent(attempt)["new"])
+    good = new.read_bytes()
+    new.chmod(0o644)
+    for bad in (b"garbage", b""):
+        new.write_bytes(bad)
+        held_cold(other, attempt, "damaged: git has the intent's commit")
+    new.write_bytes(good)
+    prune(other, attempt)
+    other.git("commit", "-q", "--allow-empty", "--only", "-m", "owner")
+    base, aside = loose(other, "HEAD^"), other.base / "aside"
+    base.rename(aside)
+    held_cold(other, attempt, "missing prerequisite")
+    aside.rename(base)
+    (other.root / ".git/shallow").write_text(other.rev() + "\n")
+    held_cold(other, attempt, "missing prerequisite")
+    (other.root / ".git/shallow").unlink()
+    evolution.reorganize(other.bundle, **call)
+    held_cold(other, attempt, "contradictory evidence")
+
+    # A git child outlives the writer while its commit is pruned: held, and then it still lands.
+    other, call = fresh()
+    with other.held_at("reference-transaction", on_refs("prepared"), call) as (child, attempt, _):
+        kill(child)
+        prune(other, attempt)
+        held_cold(other, attempt, "review lock")
+        other.release()
+        quiet(other, attempt, call)
+    assert other.refs() == (other.intent(attempt)["new"], other.intent(attempt)["epoch"]["new"])
+    held_cold(other, attempt, "damaged: branch and epoch say published")
+
+
+def refs_that_move_during_the_decision(case):
+    """The branch moves after the look and before the fence: the fence fails, nothing is concluded."""
+    call = case.split()
+    _, attempt = case.run(call, "die")
+    prune(case, attempt)
+    real, epoch = publication._epoch_oid, case.refs()[1]
+
+    def meanwhile(bundle, intent, outcome, *, write=False):
+        if write:
+            case.git("commit", "-q", "--allow-empty", "--only", "-m", "owner, just now")
+        return real(bundle, intent, outcome, write=write)
+    publication._epoch_oid = meanwhile
+    try:
+        out = publication.recover(case.bundle, case.intent(attempt))
+    finally:
+        publication._epoch_oid = real
+    assert out["effect"] == "uncertain" and "could not be fenced" in out["message"], out
+    assert case.refs()[1] == epoch
+    assert case.cold("recover", attempt)["outcome"] == "not-published"
 
 
 def history_moved_off_first_parent(case):
@@ -917,9 +1229,11 @@ def broken_policy_is_repairable(case):
 CHECKS = (published_with_drafts_and_proposals, single_write_and_noop, killed_after_intent,
           overtaken_attempt, late_child_lands, late_edits_survive, killed_while_settling,
           killed_git_leaves_locks, mixed_refs, refused_before_refs, changes_during_record,
-          intent_is_bound, owner_verbs_during_settlement, restored_ledger_is_not_settled,
+          intent_is_bound, cold_restart_before_refs, cold_restart_after_refs,
+          altered_intent_is_refused_cold, cold_evidence_missing_or_ambiguous, owner_verbs_during_settlement, restored_ledger_is_not_settled,
           settled_publication_blocks_nothing, owner_verbs_wait_for_a_publication,
-          lost_receipts_are_reported, unresolved_merge_refuses, pruned_attempt_is_held,
+          lost_receipts_are_reported, unresolved_merge_refuses, pruned_attempt_is_closed_by_refs,
+          missing_commit_proves_nothing, refs_that_move_during_the_decision,
           history_moved_off_first_parent, broken_policy_is_repairable)
 
 
@@ -941,6 +1255,8 @@ def main(scratch):
 if __name__ == "__main__":
     if sys.argv[1] == "--writer":
         writer(*sys.argv[2:])
+    elif sys.argv[1] == "--cold":
+        cold(*sys.argv[2:])
     elif sys.argv[1] == "--check":
         name, where = sys.argv[2:]
         print(globals()[name](Case(Path(where) / name)) or "ok")

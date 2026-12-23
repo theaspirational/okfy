@@ -20,8 +20,15 @@ reported, so a page its owner later put back stays. If git has pruned the commit
 `recover` closes it as not published only when the refs and the branch's complete history prove
 that; a missing commit alone is held. A publication is refused while a merge is in
 progress, and status says `diverged` when a later commit dropped its receipts. Without `host`
-direct writes are unchanged, and the MCP tools do not pass one yet.
+direct writes are unchanged, and the MCP tools pass one only on a private host connection (below).
 `scripts/publication-harness.py` interrupts real writers to check this. See [evolutionary memory](docs/evolutionary-memory.md#publishing-by-git-refs-host).
+
+### A private stdio host can publish through `okfy-mcp`
+
+With `OKFY_PUBLICATION_SCRATCH` set, `okfy_write` and `okfy_reorganize` take an `attempt` and publish
+by refs only after the client confirmed, on the same connection, that it stored the intent;
+`okfy_publication_recover` settles a stored one. Without the variable the tools are unchanged, and
+`--http` refuses it. See [the adapter's README](adapters/mcp/README.md#private-publication-host-stdio).
 
 ### Every verb that commits waits its turn
 

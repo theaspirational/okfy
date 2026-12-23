@@ -12,7 +12,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-from okfy import evolution
+from okfy import evolution, publication
 from okfy.bundle import Bundle
 from okfy.validate import PathPolicy, direct_policy
 from okfy.passages import DEFAULT_PASSAGE_TOKENS
@@ -41,7 +41,8 @@ INSTRUCTIONS = (
 
 def build_server(path: Path, journal: Path | None = None,
                  journal_text: bool = False, shared: bool = False,
-                 oidc=None, public_url: str | None = None) -> FastMCP:
+                 oidc=None, public_url: str | None = None,
+                 publication_scratch: str | None = None) -> FastMCP:
     """`shared`: this process will serve MANY clients at once (the HTTP
     transport, `serve_http`), not one agent session. The streamable-HTTP
     session manager then runs stateless with plain JSON responses — a phone
@@ -59,8 +60,19 @@ def build_server(path: Path, journal: Path | None = None,
     from one of its issuers with `okfy:read`; the SDK's own middleware answers
     401/403 and publishes the protected-resource metadata under `public_url`,
     so a client can find the issuers. The actor of a write is then what the
-    token says (`http.actor_for`), not the client's claim."""
+    token says (`http.actor_for`), not the client's claim.
+
+    `publication_scratch` (private stdio only, `okfy_mcp.publication_host`):
+    direct changes are published by refs, after the client on this connection
+    confirmed that it stored the intent, and never committed in place."""
     target = Target(path)                       # validates now, fails fast
+    scratch = None
+    if publication_scratch is not None:
+        if shared:
+            raise ValueError("publication to a host is for a private stdio connection, not HTTP")
+        from okfy_mcp import publication_host
+        scratch = publication_host.check_scratch(
+            publication_scratch, None if target.is_workspace else target.bundle.root)
     extra = {}
     if shared:
         # The SDK's DNS-rebinding guard allows only localhost Host headers by
@@ -409,6 +421,12 @@ def build_server(path: Path, journal: Path | None = None,
         return handlers.safe_call(handlers.h_changes, target, since=since,
                                   until=until, actor=actor, limit=limit)
 
+    def mutation_tool(run=None):
+        """`mcp.tool()`, unless this connection has a publication host."""
+        if scratch is None:
+            return mcp.tool()
+        return lambda tool: publication_host.off_loop(mcp, scratch, run, tool)
+
     def mutation_result(call):
         try:
             out = handlers.safe_call(call)
@@ -425,7 +443,7 @@ def build_server(path: Path, journal: Path | None = None,
             out.update(effect="filed", channel="proposal")
         return out
 
-    @mcp.tool()
+    @mutation_tool()
     def okfy_propose(target_id: str, action: str, note: str,
                      actor: str | None = None,
                      content: str | None = None, evidence: dict | None = None,
@@ -489,7 +507,16 @@ def build_server(path: Path, journal: Path | None = None,
             jrnl.write("propose", proposed_target=target_id)
         return out
 
-    @mcp.tool()
+    def run_write(host, *, concept_id, actor, **args):
+        out = mutation_result(lambda: handlers.h_write(
+            target, concept_id=concept_id, actor=actor_for(actor, write=True, verified=oidc is not None),
+            session=session, host=host, **args))
+        if jrnl is not None and "error" not in out:
+            jrnl.write("write", proposed_target=concept_id,
+                      channel=out.get("channel"))
+        return out
+
+    @mutation_tool(run_write)
     def okfy_write(concept_id: str, expect_sha256: str, actor: str | None = None,
                    content: str | None = None, patch: list[dict] | None = None,
                    note: str = "", evidence: dict | None = None,
@@ -524,17 +551,21 @@ def build_server(path: Path, journal: Path | None = None,
         the request an operation_id is bound to; not supported for proposals or legacy writes.
         A direct write cannot change the concept's type or its verified / generated / stale
         / supersedes fields — leave them as okfy_show returned them."""
-        out = mutation_result(lambda: handlers.h_write(
-            target, concept_id=concept_id, actor=actor_for(actor, write=True, verified=oidc is not None),
-            expect_sha256=expect_sha256, content=content, patch=patch, note=note,
-            evidence=evidence, session=session, operation_id=operation_id, write_origin=write_origin))
-        if jrnl is not None and "error" not in out:
-            jrnl.write("write", proposed_target=concept_id,
-                      channel=out.get("channel"))
-        return out
+        return run_write(None, concept_id=concept_id, actor=actor,
+                         expect_sha256=expect_sha256, content=content, patch=patch, note=note,
+                         evidence=evidence, operation_id=operation_id, write_origin=write_origin)
 
     if by_path:
-        @mcp.tool()
+        def run_reorganize(host, *, actor, **args):
+            def call():
+                if host is not None:
+                    host.require_attempt()
+                return evolution.reorganize(
+                    target.bundle, actor=actor_for(actor, write=True, verified=oidc is not None),
+                    archetype=lambda: handlers._schema(target.bundle), host=host, **args)
+            return mutation_result(call)
+
+        @mutation_tool(run_reorganize)
         def okfy_reorganize(action: str, source: str, bases: dict[str, str],
                             operation_id: str, destination: str | None = None,
                             actor: str | None = None, extract: str | None = None) -> dict:
@@ -553,18 +584,26 @@ def build_server(path: Path, journal: Path | None = None,
             commit, bases, versions (absent for retired ids), replayed on success.
             A preflight error changes nothing. On uncertain outcome do not issue a
             new UUID or rebase. Follow the inspection guidance."""
-            return mutation_result(lambda: evolution.reorganize(
-                target.bundle, action=action, source=source, destination=destination,
-                bases=bases, actor=actor_for(actor, write=True, verified=oidc is not None),
-                operation_id=operation_id, extract=extract,
-                archetype=lambda: handlers._schema(target.bundle)))
+            return run_reorganize(
+                None, action=action, source=source, destination=destination, bases=bases,
+                actor=actor, operation_id=operation_id, extract=extract)
+
+    if scratch is not None and not target.is_workspace:
+        def okfy_publication_recover(intent: dict) -> dict:
+            """For the host, not for a model. Settle or fence the attempt this stored
+            intent describes, without the original request; safe to repeat. Returns
+            what `okfy.publication.recover` returns; the host stores the `intent` in it."""
+            return handlers.safe_call(publication.recover, target.bundle, intent)
+
+        mutation_tool()(okfy_publication_recover)
 
     return mcp
 
 
 def serve(path: Path, journal: Path | None = None,
-         journal_text: bool = False) -> None:
-    build_server(path, journal=journal, journal_text=journal_text).run(transport="stdio")
+         journal_text: bool = False, publication_scratch: str | None = None) -> None:
+    build_server(path, journal=journal, journal_text=journal_text,
+                 publication_scratch=publication_scratch).run(transport="stdio")
 
 
 def http_app(path: Path, token: str | None = None, journal: Path | None = None,

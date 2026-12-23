@@ -221,6 +221,30 @@ and `okfy_show` takes namespaced ids. `okfy_links`, `okfy_propose` and `okfy_wri
 single bundle — point the server at that member bundle's path for those
 (`okfy_write` on a workspace is `E_WRITE_WORKSPACE`, with no fallback proposal).
 
+## Private publication host (stdio)
+
+For one program that starts `okfy-mcp serve` itself and can store a small record durably. Do not
+set this for a connection whose tool list goes to a model unfiltered. With
+`OKFY_PUBLICATION_SCRATCH=<existing private directory, absolute, outside the bundle>` in the
+server's environment, direct changes are [published by Git refs](../../docs/evolutionary-memory.md#publishing-by-git-refs-host)
+and never committed in place. An unusable value, or `--http`, refuses to start.
+
+- `okfy_write` and `okfy_reorganize` list an optional `attempt`: a fresh lowercase UUID the host
+  stored. A direct change without a valid one is refused. A proposal-only concept is filed as
+  before; `attempt` is then not used and nothing is recorded.
+- During the call the server sends a request on the same connection:
+  `{"method": "host/command", "params": {"command": "okfy/publication-record", "intent": {...}}}`.
+  Store the intent under its `attempt`, then answer with the same id and the result
+  `{"stored": true}`. An error, any other result, no answer in 30 seconds or end of input stops
+  the publication before any ref moves (`E_PUBLICATION_INTENT`).
+- A second such request carries the outcome. Refusing it does not undo anything: the tool result
+  says `recorded: false`, and its `intent` is the one to store.
+- Server request ids start at 0 and are independent of the client's ids.
+- `okfy_publication_recover(intent)` returns `okfy.publication.recover(bundle, intent)` as it is,
+  without the original request and without a record request. It is listed on this connection only.
+- Other calls are answered meanwhile. Cancelling the tool call does not stop a publication; the
+  outcome still arrives as the second request.
+
 ## Transports: stdio, or HTTP behind a token
 
 stdio is the default: the client launches one server process per agent

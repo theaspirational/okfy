@@ -233,7 +233,8 @@ other writers or stores, and no idempotency promise for proposals.
 
 A direct write commits in the live worktree, so a crash can leave files changed and no commit.
 A Python caller that can store a small record may pass `host=` to `proposals.write_direct` or
-`evolution.reorganize` (path routing only; the MCP tools and the CLI do not pass one). Planning
+`evolution.reorganize` (path routing only; the CLI passes none, `okfy-mcp` only on a
+[private host connection](../adapters/mcp/README.md#private-publication-host-stdio)). Planning
 and every check above still run on the live bundle. Then:
 
 1. `Operation.apply` runs **once**, in a private `git clone --no-local --no-hardlinks` of the

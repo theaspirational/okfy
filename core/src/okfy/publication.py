@@ -216,6 +216,34 @@ def _index_state(bundle, intent, rel, main):
     return "old" if entry == _tree_entry(bundle, intent["old"], rel) else "diverged"
 
 
+def stale_index(bundle):
+    """(epoch record, paths) when the index still has paths as they were before the last
+    publication, so that a commit of it would take published pages back; else None.
+
+    For the verbs that commit the index and know no intent. The epoch names the published commit
+    and git has both trees, so nothing more is stored. The last epoch is enough: `publish` makes
+    this check too, and so never replaces the epoch of a publication that is still pending."""
+    if not (bundle.root / ".git").exists():
+        return None
+    oid = git(bundle, "for-each-ref", "--format=%(objectname)", EPOCH).decode("ascii").strip()
+    if not oid:
+        return None
+    try:
+        last = _read_epoch(bundle, oid)
+    except Held:
+        return None         # recover could not settle it either; `publish` holds on it
+    new = last["commit"]
+    # Off the branch (reset, perhaps pruned) there is nothing published here to take back.
+    if last["outcome"] != "published" or run_git(
+            bundle.root, "merge-base", "--is-ancestor", new, "HEAD", capture_output=True).returncode:
+        return None
+    main, versions = head(bundle), {"old": f"{new}^", "new": new}
+    changed = git(bundle, "diff", "--no-renames", "--name-only", "-z", f"{new}^", new)
+    stale = [rel for rel in map(os.fsdecode, changed.rstrip(b"\0").split(b"\0"))
+             if _index_state(bundle, versions, rel, main) == "old"]
+    return (last, stale) if stale else None
+
+
 def _settlement(bundle, op, intent):
     main = head(bundle)
     files = {rel: _file_plan(bundle, intent, rel, main)[0] for rel in _paths(op)}

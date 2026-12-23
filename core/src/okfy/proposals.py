@@ -30,7 +30,8 @@ from okfy.sourcemap import cited_span
 from okfy.transcript_lint import _SEGMENT
 from okfy.validate import (LINK_RE, PathPolicy, Report, _check_archetype, _declared_types,
                            _index_mode, _norm, _shard_files, _source_checker,
-                           archetype_applies, checked_direct_policy, ledger_prefix_check,
+                           archetype_applies, checked_direct_policy,
+                           interrupted_publication_first, ledger_prefix_check,
                            resolve_link, review_due_date, review_path_policy)
 
 ACTIONS = {"create", "update", "delete", "supersede", "flag", "gap"}
@@ -235,7 +236,8 @@ def _ledger_rewritten_refusal(check, context: str) -> str:
     return (
         f"E_LEDGER_REWRITTEN: {check.relpath} diverges from its committed "
         f"HEAD version at byte offset {check.offset} (row {check.row}) — "
-        f"{context}. Repair: restore the file from git (`git show "
+        f"{context}. Repair: "
+        f"{interrupted_publication_first(check.relpath)}restore the file from git (`git show "
         f"HEAD:{check.relpath}`), then re-append the corrected decision as a "
         "NEW row — the ledger never edits a row in place — then try again")
 
@@ -257,7 +259,12 @@ def _refuse_if_ledger_rewritten(bundle: Bundle, *relpaths: str) -> None:
     Fail-fast and a can't-bypass backstop answer two different questions
     ("avoid the wasted work" vs. "can anything possibly slip past"); each
     call site here reopens the gap the other does not cover, so collapsing
-    either one away is not a simplification."""
+    either one away is not a simplification.
+
+    The memory ledger can be whole again while the index is not: an owner put
+    only that file back after an interrupted publication. So the index is
+    compared with the last publication as well (`publication.stale_index`),
+    for the same callers at the same two points."""
     for relpath in relpaths:
         check = ledger_prefix_check(bundle, relpath)
         if check.outcome == "rewritten":
@@ -266,6 +273,19 @@ def _refuse_if_ledger_rewritten(bundle: Bundle, *relpaths: str) -> None:
                 f"{relpath}'s append-only contract is already broken — in "
                 "the index, the working tree, or both — refused before "
                 "anything is written or committed"))
+    if memory.MEMORY_FILE in relpaths:
+        from okfy.publication import stale_index
+        pending = stale_index(bundle)
+        if pending:
+            last, stale = pending
+            raise ValueError(
+                f"E_PUBLICATION_PENDING: the index still has {', '.join(stale)} as "
+                f"before the published commit {last['commit']} (attempt "
+                f"{last['attempt']}), and a commit now would take that back — "
+                "refused before anything is written or committed. Have the host "
+                "run okfy.publication.recover with that attempt's stored intent, "
+                "then try again. Only if you staged a page's earlier text on "
+                "purpose, commit that page yourself first (`git commit -- <page>`)")
 
 
 def one_writer(verb):

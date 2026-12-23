@@ -103,6 +103,11 @@ CODES: dict[str, dict] = {
         "summary": "this publication attempt did not move the branch and, by the epoch ref, no longer can",
         "way_out": "if receipts is empty, send the same request again with a new attempt",
     },
+    "E_PUBLICATION_PENDING": {
+        "kind": "error",
+        "summary": "the index still holds pages as they were before the last published memory write; committing it would take that write back",
+        "way_out": "have the host run okfy.publication.recover with the stored intent of the attempt the message names; an earlier text staged on purpose needs a commit of its own (`git commit -- <page>`)",
+    },
     "E_PUBLICATION_PREPARE": {
         "kind": "error",
         "summary": "the isolated apply of a published memory write did not commit; the live bundle is unchanged",
@@ -852,7 +857,7 @@ CODES: dict[str, dict] = {
     "E_LEDGER_REWRITTEN": {
         "kind": "error",
         "summary": "meta/memory.jsonl or meta/ledger.jsonl's index (staged) or working-tree content is not a byte-prefix of its committed HEAD version — an already-committed row was edited or removed instead of only ever being appended to; proves nothing about a rewrite that was itself already committed, only catches an uncommitted or staged-but-uncommitted one",
-        "way_out": "restore the file from git (the committed HEAD blob), re-stage it, then re-append the corrected decision as a NEW row — the ledger never edits a row in place",
+        "way_out": "for meta/memory.jsonl after an interrupted published write, have its host run okfy.publication.recover and restore nothing by hand; otherwise restore the file from git (the committed HEAD blob), re-stage it, then re-append the corrected decision as a NEW row — the ledger never edits a row in place",
     },
     "W_LEDGER_UNVERIFIABLE": {
         "kind": "warning",

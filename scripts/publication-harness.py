@@ -626,6 +626,133 @@ def owner_verbs_during_settlement(case):
     assert publication.recover(case.bundle, case.intent(attempt), case.request(call))["effect"] == "committed"
 
 
+def restore(case, *rels):
+    """What the ledger refusal's repair says: HEAD's version, in the file and in the index."""
+    for rel in rels:
+        (case.root / rel).write_bytes(case.git("show", f"HEAD:{rel}"))
+        case.git("add", "--", rel)
+
+
+def restored_ledger_is_not_settled(case):
+    """The ledger is put back by hand over a killed publication. Its check passes again, but the
+    index still holds the old pages: nothing may commit that index until recover moved it."""
+    provision_owner_verbs(case)
+    b, free = case.bundle, case.root / "notes/free.md"
+    queued = [f"proposals/{path.stem}" for path in (case.root / "proposals").glob("*.md")]
+    verbs = {"reject": lambda: proposals.reject(b, queued[0], "fictional", as_actor="human:fixture"),
+             **owner_verbs(case),
+             "accept": lambda: proposals.accept(b, queued[0], as_actor="human:fixture"),
+             "_commit": lambda: proposals._commit(b, ["notes/free.md"], "fictional")}
+    call = case.move()
+    attempt = published_then_killed(case, call)
+    published = case.rev()
+    free.write_text(free.read_text() + "\nStaged draft.\n")
+    case.git("add", "notes/free.md")
+    staged = case.git("ls-files", "-s", "--", "notes/free.md")
+    free.write_text(free.read_text() + "\nUnstaged draft.\n")
+    draft = free.read_bytes()
+
+    def all_refuse():
+        failed = []
+        for name, verb in verbs.items():
+            before, refs = case.snapshot(), case.refs()
+            try:
+                verb()
+                said = "committed"
+            except Exception as exc:
+                said = str(exc)
+            if "E_PUBLICATION_PENDING" not in said or "publication.recover" not in said \
+                    or attempt not in said or case.snapshot() != before or case.refs() != refs:
+                failed.append(f"{name}: {said[:60]!r}, A back: "
+                              f"{f'{A}.md'.encode() in case.git('ls-tree', '-r', '--name-only', 'HEAD')}, "
+                              f"status {case.status(attempt, call)['settlement']}")
+                case.git("reset", "-q", "--soft", published)
+        assert not failed, "\n".join(failed)
+
+    try:
+        verbs["reject"]()
+        raise AssertionError("a pending publication did not refuse")
+    except ValueError as exc:       # the refusal that used to suggest the restore below
+        assert "E_LEDGER_REWRITTEN" in str(exc) and "publication.recover" in str(exc), exc
+    restore(case, LEDGER)
+    all_refuse()
+    restore(case, "log.md")
+    all_refuse()
+    # Nor may another publication replace the epoch that names the unsettled one.
+    before, refs = case.snapshot(), case.refs()
+    out, _ = case.run(dict(concept_id="notes/w", expect_sha256="absent", text="Other.", actor=ACTOR,
+                           operation_id=str(uuid.uuid4())))
+    assert "E_PUBLICATION_PENDING" in out.get("raised", "") and not out["applied"], out
+    assert case.snapshot() == before and case.refs() == refs
+    # An owner's own commit in between does not hide it.
+    case.git("commit", "-qm", "owner", "--allow-empty", "--only")
+    published = case.rev()
+    all_refuse()
+    assert case.recover(attempt, call)["settlement"] == "settled"
+    assert case.git("ls-files", "-s", "--", "notes/free.md") == staged and free.read_bytes() == draft
+    case.git("reset", "-q", "--", "notes/free.md")
+    del verbs["accept"], verbs["_commit"]      # the proposal and the draft are gone by then
+    for name, verb in verbs.items():
+        main = case.rev()
+        verb()
+        assert case.rev("HEAD^") == main, name
+        assert case.status(attempt, call)["settlement"] == "settled", name
+    assert case.read(f"{A}.md") is None and case.read(f"{C}.md") == case.git("show", f"HEAD:{C}.md")
+
+
+def settled_publication_blocks_nothing(case):
+    """After a settled one: drafts, a later version, a page taken back by its owner, a reset with
+    the commit pruned. Only a page staged at exactly its old bytes asks for a commit of its own."""
+    call = dict(concept_id=B, expect_sha256=case.sha(B), text="New text.", actor=ACTOR,
+                operation_id=str(uuid.uuid4()))
+    page, old = case.root / f"{B}.md", case.read(f"{B}.md")
+    out, attempt = case.run(call)
+    assert out["settlement"] == "settled"
+    count = iter(range(99))
+
+    def add():
+        main = case.rev()
+        ledger.add_row(case.bundle, "r1", f"s{next(count)}", ["in"], "p1", ["out"], "ok")
+        assert case.rev("HEAD^") == main
+
+    page.write_bytes(old)                       # an unstaged draft, even of the old bytes
+    add()
+    assert page.read_bytes() == old and case.git("show", f"HEAD:{B}.md") != old
+    page.write_bytes(old + b"\nReworked.\n")    # a staged edit rides along, as it always did
+    case.git("add", f"{B}.md")
+    add()
+    assert case.git("show", f"HEAD:{B}.md") == page.read_bytes()
+    assert case.status(attempt, call)["files"][f"{B}.md"] == "superseded"
+
+    call.update(expect_sha256=case.sha(B), operation_id=str(uuid.uuid4()))
+    old = page.read_bytes()
+    assert case.run(call)[0]["settlement"] == "settled"
+    page.write_bytes(old)
+    case.git("add", f"{B}.md")
+    before = case.snapshot()
+    try:
+        add()
+        raise AssertionError("an old page in the index was committed")
+    except ValueError as exc:
+        assert "E_PUBLICATION_PENDING" in str(exc) and f"{B}.md" in str(exc), exc
+    assert case.snapshot() == before
+    case.git("commit", "-qm", "owner takes it back", "--", f"{B}.md")
+    add()
+    assert case.git("show", f"HEAD:{B}.md") == old
+
+    call.update(operation_id=str(uuid.uuid4()))
+    out, _ = case.run(call)
+    proposals.refine(case.bundle, B, old.decode())      # the sanctioned way back
+    assert case.git("show", f"HEAD:{B}.md") == old
+    case.git("reset", "-q", "--hard", f"{out['commit']}^")
+    add()
+    case.git("reflog", "expire", "--expire=now", "--all")
+    case.git("update-ref", "-d", "ORIG_HEAD")
+    case.git("prune", "--expire=now")
+    assert not case.rev(f"{out['commit']}^{{commit}}")
+    add()
+
+
 def owner_verbs_wait_for_a_publication(case):
     """A healthy writer between its refs and its files: a verb waits, then builds on the result."""
     provision_owner_verbs(case)
@@ -790,7 +917,8 @@ def broken_policy_is_repairable(case):
 CHECKS = (published_with_drafts_and_proposals, single_write_and_noop, killed_after_intent,
           overtaken_attempt, late_child_lands, late_edits_survive, killed_while_settling,
           killed_git_leaves_locks, mixed_refs, refused_before_refs, changes_during_record,
-          intent_is_bound, owner_verbs_during_settlement, owner_verbs_wait_for_a_publication,
+          intent_is_bound, owner_verbs_during_settlement, restored_ledger_is_not_settled,
+          settled_publication_blocks_nothing, owner_verbs_wait_for_a_publication,
           lost_receipts_are_reported, unresolved_merge_refuses, pruned_attempt_is_held,
           history_moved_off_first_parent, broken_policy_is_repairable)
 

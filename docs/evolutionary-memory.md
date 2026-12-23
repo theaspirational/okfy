@@ -211,7 +211,9 @@ cooperate on one advisory lock per bundle. In a bundle with its own repository
 so do the other verbs that commit: `refine`, `dismiss`, `stale`, `ledger add`,
 `dissent add`/`waive`, `eval run`/`verdict` and `migrate ids`. Their commits
 include the whole index, so they also refuse (`E_LEDGER_REWRITTEN`, nothing
-written) while `meta/memory.jsonl` lacks its committed prefix. `package`, `log`
+written) while `meta/memory.jsonl` lacks its committed prefix, and
+(`E_PUBLICATION_PENDING`) while the index holds pages from before the last
+published write (see below). `package`, `log`
 and `migrate seed-uid` do not take the lock; do not overlap them or other
 operator maintenance with these writes. Readers also take no review lock:
 listing/show can observe intermediate file states.
@@ -243,7 +245,24 @@ and every check above still run on the live bundle. Then:
 3. One ref transaction moves the branch from old to new **and** the epoch ref from its old value.
 4. Pages, `log.md` and the index go forward, `meta/memory.jsonl` last. While that is pending,
    direct writes, review decisions and every other OKFy verb that commits refuse, because the
-   ledger lacks its committed prefix. Run `recover`, not the repair that refusal suggests.
+   ledger lacks its committed prefix. Run `recover`; do not restore the ledger by hand.
+
+If someone did restore it, its prefix check passes while the index still holds the old pages, and
+the next commit of that index would take the published ones back. So the same verbs, and a new
+publication, also read the epoch: while its commit is on the branch and the index has one of that
+commit's paths exactly as in its parent, not as in HEAD, they refuse with
+`E_PUBLICATION_PENDING` before writing anything. The message names the attempt and the paths;
+`recover` with that attempt's intent settles it. Limits:
+
+* A page you staged on purpose at exactly its text from before the last publication looks the same
+  to git, and is refused too. Nothing is changed; commit it by itself (`git commit -- <page>`; do
+  not run `recover`, which would move it forward). Other staged edits, unstaged
+  drafts and pages changed by a later commit do not count.
+* Only the index is compared. After `git reset` (index new, files still old) plus a restored
+  ledger, a verb is not refused: one that writes a page that is still old commits it from that
+  text, and one that logs commits `log.md` without the published line. Run `recover` first there too.
+* Plain `git commit` is not guarded, and an unreadable epoch is not evidence, so it blocks only
+  publications.
 
 A publication is refused, before the clone and again right before the refs, while a merge is in
 progress (unmerged entries or `MERGE_HEAD`): the index could not follow, and the merge commit

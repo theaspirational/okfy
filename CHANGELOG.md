@@ -26,6 +26,11 @@ to the commit, and refuse with `E_LEDGER_REWRITTEN` before writing anything when
 `meta/memory.jsonl` lacks its committed prefix. Before, one that ran over an interrupted
 publication committed the old pages back and dropped its receipts.
 
+They, review decisions, direct writes and new publications also refuse, with the new
+`E_PUBLICATION_PENDING`, while the index still holds pages from before the last published write.
+That is what restoring only `meta/memory.jsonl` by hand leaves; the ledger refusal used to suggest
+it and now names `publication.recover` first.
+
 ### `okfy_reorganize` can delete a page
 
 `action: "delete"` removes `source` in one commit, with the same retirement checks as move and

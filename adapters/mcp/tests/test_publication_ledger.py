@@ -89,7 +89,7 @@ class Fixture(unittest.TestCase):
         self.addCleanup(lambda: (os.environ.clear(), os.environ.update(before)))
         os.environ.update(IDENTITY)
         for name in ("empty", "scratch"):
-            (self.base / name).mkdir()
+            (self.base / name).mkdir(mode=0o700)
         self.root = init_bundle(self.base / "memory", self.base / "empty")
         purpose = self.root / "meta/purpose.md"
         meta, body = frontmatter.parse(purpose.read_text())
@@ -158,6 +158,17 @@ class Fixture(unittest.TestCase):
         for key, value in parts.items():
             self.assertEqual(out[key], value, key)
         return out
+
+    def stage(self, server, content, plan=None):
+        """A plan with one write of notes/a, and its publish call sent."""
+        plan, step = plan or str(uuid.uuid4()), str(uuid.uuid4())
+        out = server.call("okfy_plan_begin", plan_id=plan, actor=ACTOR)
+        if "error" in out:
+            return out
+        server.call("okfy_write", concept_id="notes/a", actor=ACTOR, content=content, plan_id=plan, operation_id=step,
+                    expect_sha256=evolution.digest((self.root / "notes/a.md").read_bytes()))
+        server.send("tools/call", name="okfy_plan_publish", arguments={"plan_id": plan, "steps": [step]})
+        return None
 
 
 class PublicationLedger(Fixture):
@@ -314,9 +325,9 @@ class PublicationLedger(Fixture):
         hook.write_text(HOOK.format(flag=flag))
         hook.chmod(0o755)
         with Server(self.base) as server:
-            server.send("tools/call", name="okfy_write", arguments={
-                "concept_id": "notes/a", "actor": ACTOR, "content": "New.", "attempt": str(uuid.uuid4()),
-                "expect_sha256": evolution.digest((self.root / "notes/a.md").read_bytes())})
+            self.stage(server, "New.")
+            ready = json.loads(server.proc.stdout.readline())
+            server.line({"id": ready["id"], "result": {"attempt": str(uuid.uuid4())}})
             asked = json.loads(server.proc.stdout.readline())
             server.line({"id": asked["id"], "result": {"stored": True}})
             self.until((flag / "reached").exists)
@@ -327,14 +338,14 @@ class PublicationLedger(Fixture):
             (flag / "go").touch()
             self.until(lambda: server.call(TOOL)["state"] != "unknown")
             base = self.committed()
-            self.assertTrue(base.startswith(first) and len(base) > len(first))
+            self.assertNotIn(first, base)
             self.assertEqual(self.ledger.read_bytes(), first)
             second = self.propose("Second")
             self.expect("changed", server, committed=extent(base), file=extent(first + second))
             out = server.call("okfy_publication_recover", intent=asked["params"]["intent"])
             self.assertEqual((out["outcome"], out["settlement"]), ("published", "settled"))
-            self.expect("valid", server, committed=extent(base), pending=extent(second, rows=1))
-            self.assertEqual(self.ledger.read_bytes(), base + second)
+            self.expect("valid", server, committed=extent(base), pending=extent(first + second, rows=2))
+            self.assertEqual(self.ledger.read_bytes(), base + first + second)
 
     def until(self, ready):
         end = time.monotonic() + 20
@@ -411,16 +422,18 @@ class SalvageFixture(Fixture):
 
     def publish(self, content="Published."):
         self.look()
-        server, attempt = self.server, str(uuid.uuid4())
-        server.send("tools/call", name="okfy_write", arguments={
-            "concept_id": "notes/a", "actor": ACTOR, "content": content, "attempt": attempt,
-            "expect_sha256": evolution.digest((self.root / "notes/a.md").read_bytes())})
+        server = self.server
+        stopped = self.stage(server, content)
+        if stopped:
+            return stopped
         call = server.ids
         while True:
             message = json.loads(server.proc.stdout.readline())
             if message.get("method") == "host/command":
-                self.intent = message["params"]["intent"]
-                server.line({"id": message["id"], "result": {"stored": True}})
+                asked = message["params"]
+                self.intent = asked.get("intent")
+                server.line({"id": message["id"], "result": {"stored": True} if self.intent else
+                             {"attempt": str(uuid.uuid4())}})
             elif message.get("id") == call:
                 return json.loads(message["result"]["content"][0]["text"])
 
@@ -449,11 +462,12 @@ class Salvage(SalvageFixture):
         self.assertEqual((out["effect"], out["outcome"], out["settlement"]), ("committed", "published", "settled"))
         log = self.git("show", "HEAD:log.md")
         self.assertEqual((self.records(log), self.log.read_bytes()), ([line], log))
-        self.assertTrue(self.committed().startswith(self.git("show", f"HEAD~:{LEDGER}") + rows))
-        self.expect("valid", pending={**extent(b""), "rows": 0})
+        self.assertEqual(self.ledger.read_bytes(), self.committed() + rows)
+        self.expect("valid", pending=extent(rows, rows=3))
         self.assertEqual((queue(), draft.read_text()), (filed, "My draft."))
         # An independent one, after another tear at another place.
-        rows, again = self.tear("Fourth", cut=33)
+        more, again = self.tear("Fourth", cut=33)
+        rows += more
         self.salvaged(self.look(), rows, again)
         self.assertEqual(self.publish("Again.")["settlement"], "settled")
         self.assertEqual(len(self.records(self.git("show", "HEAD:log.md"))), 2)
@@ -472,9 +486,11 @@ class Salvage(SalvageFixture):
     def test_killed_at_every_step(self):
         """0: before the log is replaced; 1: replaced, not synced; 2: before its directory is
         synced; 3: cut, not synced. The same call then finishes, once."""
+        rows = b""
         for point, saved, cut in (("0", 0, False), ("1", 1, False), ("2", 1, False), ("3", 1, True)):
             with self.subTest(point=point):
-                rows, torn = self.tear("Row" + point)
+                more, torn = self.tear("Row" + point)
+                rows += more            # none of them is ever part of the publications between
                 expected, before = self.look(), len(self.records())
                 live = self.ledger.read_bytes()
                 died = subprocess.run([sys.executable, "-c", DIE, str(self.root), point],
@@ -991,7 +1007,8 @@ class Reconcile(SalvageFixture):
         self.assertEqual(self.ledger.read_bytes(), base[:40] + b"mine" + base[40:])
 
     def test_waits_for_host_recovery(self):
-        """A publication stopped before its files, at three points; then only the ledger is left."""
+        """A publication stopped before its files, at three points; then only the ledger is left. Pending
+        rows stand where the published ones belong, so only `recover`, which knows both, can place them."""
         for point in ("nothing moved", "index reset by hand", "log only", "all but the ledger"):
             with self.subTest(point=point):
                 row = self.propose("Row" + point[:3])
@@ -1008,17 +1025,17 @@ class Reconcile(SalvageFixture):
                     page.write_bytes(after[page])
                     if point == "all but the ledger":
                         self.log.write_bytes(after[self.log])
-                size = len(live[self.ledger])
                 if point == "nothing moved":
                     self.refused_by(self.look(), "staged change")
                 elif point != "all but the ledger":
                     self.refused_by(self.look(), "recover that first")
-                else:               # the one step left is the same one `recover` would do
-                    self.completed(self.look(), size)
+                else:
+                    self.refused_by(self.look(), "not just a shorter")
                 out = self.server.call("okfy_publication_recover", intent=intent)
                 self.assertEqual((out["outcome"], out["settlement"]), ("published", "settled"), out)
                 self.assertEqual({path: path.read_bytes() for path in live}, after)
-                self.assertIn(row, self.committed())
+                self.assertTrue(self.ledger.read_bytes().endswith(row))
+                self.assertNotIn(row, self.committed())
                 # Settled, and cut short later: `recover` only reports that, `reconcile` completes it.
                 self.ledger.write_bytes(self.committed()[:50])
                 out = self.server.call("okfy_publication_recover", intent=out["intent"])
@@ -1107,7 +1124,8 @@ class Reconcile(SalvageFixture):
         self.assertEqual((out["effect"], out["interrupted"]),
                          ("salvaged", {"command": "not-recorded", "missing_proposals": []}))
         self.assertEqual((self.ledger.read_bytes(), page.read_bytes()), (base, dirty))
-        self.assertEqual(self.publish("Over it.")["effect"], "uncertain")   # the page is still unsettled
+        self.assertEqual(self.publish("Over it.")["effect"], "refused")     # the page is still unsettled
+        self.assertEqual((self.committed(), page.read_bytes()), (base, dirty))
         self.git("checkout", "-q", "--", "notes/a.md")
         self.assertEqual(self.publish("After it.")["settlement"], "settled")
 
@@ -1144,21 +1162,23 @@ class UnreadableLedger(SalvageFixture):
     CODE, FIELDS = "E_PUBLICATION_LEDGER_UNREADABLE", {"error", "effect", "operation_id", "message", "way_out"}
 
     def request(self, tool, operation, private=True):
+        """(tool, arguments): on the private connection, the plan that would take such a step."""
+        if private:
+            return "okfy_plan_begin", {"plan_id": operation, "actor": ACTOR}
         sha = evolution.digest((self.root / "notes/a.md").read_bytes())
         args = {"actor": ACTOR, "operation_id": operation}
-        if private:
-            args["attempt"] = str(uuid.uuid4())
         if tool == "okfy_write":
-            return {**args, "concept_id": "notes/a", "content": "Newer.", "expect_sha256": sha}
-        return {**args, "action": "move", "source": "notes/a", "destination": "notes/b",
-                "bases": {"notes/a": sha, "notes/b": "absent"}}
+            return tool, {**args, "concept_id": "notes/a", "content": "Newer.", "expect_sha256": sha}
+        return tool, {**args, "action": "move", "source": "notes/a", "destination": "notes/b",
+                      "bases": {"notes/a": sha, "notes/b": "absent"}}
 
     def stops(self, code, tool="okfy_write", operation=None, private=True):
         """The real tool's refusal: no record request came first, and nothing changed."""
         operation = operation or str(uuid.uuid4())
         with Server(self.base, private=private) as server:
             before, refs = self.snapshot(), self.git("for-each-ref")
-            server.send("tools/call", name=tool, arguments=self.request(tool, operation, private))
+            name, arguments = self.request(tool, operation, private)
+            server.send("tools/call", name=name, arguments=arguments)
             message = json.loads(server.proc.stdout.readline())
             self.assertEqual(message.get("id"), server.ids, message)
             self.assertEqual((self.snapshot(), self.git("for-each-ref")), (before, refs))
@@ -1215,12 +1235,11 @@ class UnreadableLedger(SalvageFixture):
             self.ledger.write_bytes(base + row[:40])
             self.stops("E_MEMORY_UNCERTAIN")
             self.git("reset", "-q")
-        for path in (self.root / "notes/a.md", self.log):
-            with self.subTest("dirty", path=path.name):
-                was = path.read_bytes()
-                path.write_bytes(was + b"More.\n")
-                self.stops("E_MEMORY_UNCERTAIN")
-                path.write_bytes(was)
+        with self.subTest("dirty"):     # a page is the plan's only once a step names it
+            was = self.log.read_bytes()
+            self.log.write_bytes(was + b"More.\n")
+            self.stops("E_MEMORY_UNCERTAIN")
+            self.log.write_bytes(was)
         self.stops(self.CODE)
 
     def test_epoch_and_pending_publication(self):
@@ -1252,18 +1271,22 @@ class UnreadableLedger(SalvageFixture):
         self.ledger.write_bytes(self.committed() + row[:40])
         # Committed: the receipt answers (here for another request), not the ledger's end.
         with Server(self.base) as server:
-            out = server.call("okfy_write", **self.request("okfy_write", done["operation_id"]))
+            name, arguments = self.request("okfy_write", done["operation_id"])
+            out = server.call(name, **arguments)
         self.assertEqual((out["error"], out["effect"]), ("E_MEMORY_OPERATION", "refused"), out)
         self.ledger.write_bytes(self.committed())
         # Torn while the host stores the intent: fenced, as before.
         with Server(self.base) as server:
-            server.send("tools/call", name="okfy_write",
-                        arguments=self.request("okfy_write", str(uuid.uuid4())))
+            self.stage(server, "Newer.")
             call = server.ids
             while (message := json.loads(server.proc.stdout.readline())).get("id") != call \
                     or "method" in message:
-                self.ledger.write_bytes(self.committed() + row[:40])
-                server.line({"id": message["id"], "result": {"stored": True}})
+                if "ready" in message["params"]:
+                    answer = {"attempt": str(uuid.uuid4())}
+                else:
+                    self.ledger.write_bytes(self.committed() + row[:40])
+                    answer = {"stored": True}
+                server.line({"id": message["id"], "result": answer})
         out = json.loads(message["result"]["content"][0]["text"])
         self.assertEqual(out["error"], "E_PUBLICATION_NOT_PUBLISHED", out)
 
@@ -1271,8 +1294,8 @@ class UnreadableLedger(SalvageFixture):
         self.tear("First")
         with Server(self.base) as server:
             with proposals.review_lock(self.bundle, direct=True):
-                server.send("tools/call", name="okfy_write",
-                            arguments=self.request("okfy_write", str(uuid.uuid4())))
+                name, arguments = self.request("okfy_write", str(uuid.uuid4()))
+                server.send("tools/call", name=name, arguments=arguments)
                 self.assertFalse(select.select([server.proc.stdout], [], [], 1)[0])
             out = json.loads(json.loads(server.proc.stdout.readline())["result"]["content"][0]["text"])
         self.assertEqual(out["error"], self.CODE)

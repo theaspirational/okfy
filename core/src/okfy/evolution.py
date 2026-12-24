@@ -540,6 +540,29 @@ def _links(bundle, body, old_id, new_id, source, destination, action):
     return LINK_RE.sub(replace, body)
 
 
+def active_docs(bundle):
+    """{id: (bytes, metadata, body)} of the active concepts including protected pages and meta. Fails
+    closed on a partial scan. No generated index, proposal or foreign workspace."""
+    unreadable = []
+    docs = {}
+    for path in listing_paths(bundle, unreadable):
+        cid = bundle.concept_id(path)
+        try:
+            raw = path.read_bytes()
+            docs[cid] = (raw, *frontmatter.parse(p._text(raw)))
+        except (ValueError, OSError):
+            unreadable.append(cid)
+    if unreadable:
+        refuse(f"incomplete active concept scan: {sorted(unreadable)}")
+    return docs
+
+
+def links_to(bundle, cid, body, source):
+    """Whether the page `cid` with this body has an OKF link to `source`."""
+    return any(not is_external(m[1]) and resolve_link(bundle, bundle.root / f"{cid}.md", m[1]) == source
+               for m in LINK_RE.finditer(body))
+
+
 def _check_retirement(bundle, docs, source):
     # These are live OKFy references, but NOT inline Markdown links. Don't
     # rewrite a decision, evaluation or a proposal on the author's behalf.
@@ -572,10 +595,9 @@ def _check_retirement(bundle, docs, source):
 
 
 def reorganize(bundle, *, action, source, destination, bases, actor, operation_id,
-               extract=None, archetype=None, host=None):
-    """`host` (an `okfy.publication.Host`): apply in an isolated clone and publish by refs."""
+               extract=None, archetype=None):
     actor = check_actor(actor)
-    with p.review_lock(bundle, direct=True) as lock:
+    with p.review_lock(bundle, direct=True):
         policy = checked_direct_policy(bundle)
         if not isinstance(policy, PathPolicy):
             refuse("operator must configure direct.prefixes")
@@ -591,24 +613,9 @@ def reorganize(bundle, *, action, source, destination, bases, actor, operation_i
             action=action, source=source, destination=destination, bases=bases,
             extract=extract, actor=actor))
         if op.result:
-            if host is not None:
-                from okfy import publication
-                publication.name_unreadable_ledger(op)
             return op.result if "error" in op.result else {**op.result, "replayed": True}
 
-        # Enumerate active concepts including protected pages and meta, fail closed on a
-        # partial scan. No generated index, proposal or foreign workspace rewrite.
-        unreadable = []
-        docs = {}
-        for path in listing_paths(bundle, unreadable):
-            cid = bundle.concept_id(path)
-            try:
-                raw = path.read_bytes()
-                docs[cid] = (raw, *frontmatter.parse(p._text(raw)))
-            except (ValueError, OSError):
-                unreadable.append(cid)
-        if unreadable:
-            refuse(f"incomplete active concept scan: {sorted(unreadable)}")
+        docs = active_docs(bundle)
         if source not in docs or (destination is not None and
                                   (destination in docs) != (action in ("merge", "delete"))):
             refuse("source must exist; destination must exist only for merge or delete")
@@ -642,9 +649,7 @@ def reorganize(bundle, *, action, source, destination, bases, actor, operation_i
             planned[source] = (raw, None)
             if destination is None:
                 for cid, (_, _, body) in docs.items():
-                    if cid != source and any(
-                            not is_external(m[1]) and resolve_link(bundle, bundle.root / f"{cid}.md", m[1]) == source
-                            for m in LINK_RE.finditer(body)):
+                    if cid != source and links_to(bundle, cid, body, source):
                         refuse(f"{cid} links to {source}; remove the link first or name the page "
                                "that replaces it as destination")
         elif action == "split":
@@ -690,7 +695,4 @@ def reorganize(bundle, *, action, source, destination, bases, actor, operation_i
             refuse("bases must name exactly source, destination (not for delete) and rewritten backlinks")
         for cid, (before, after) in planned.items():
             p._refuse_base_moved(cid, bases[cid], digest(before))
-        if host is not None:
-            from okfy import publication
-            return {**publication.publish(op, host, lock, action, actor, planned), "replayed": False}
         return {**op.apply(action, actor, planned), "replayed": False}

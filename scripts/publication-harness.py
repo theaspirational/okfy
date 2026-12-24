@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Interrupt real published memory writes and check what status and recover make of them.
+"""Interrupt real published memory plans and check what status and recover make of them.
 
     python3 scripts/publication-harness.py [scratch-dir]
 
 Standard library and git only (plus okfy's own PyYAML); needs no install and no network. Every
 bundle, page and actor is fictional and built below the scratch directory. Writers run as separate
-processes through the public functions (`write_direct`, `reorganize`, `publication.*`) and are
+processes through the core functions (`plan.Plan`, `publication.*`), mostly with a plan of one step, and are
 stopped with SIGKILL while a real git hook holds the git child at a known point. Nothing is
 patched (one check adds an owner's commit at a point no hook reaches), and no check removes a lock, ref or file to make a recovery succeed. The mixed-refs case
 needs strace to stop git between two renames; without it, it is reported as SKIP.
@@ -51,6 +51,7 @@ if os.environ.get("OKFY_HARNESS") != "1":
 
 from okfy import (dissent, evaluation, evolution, frontmatter, ledger, memory, proposals,  # noqa: E402
                   publication)
+from okfy.plan import Plan  # noqa: E402
 from okfy.bundle import Bundle  # noqa: E402
 from okfy.commands.bundle import cmd_migrate  # noqa: E402
 from okfy.init import init_bundle  # noqa: E402
@@ -62,6 +63,9 @@ class FileHost:
     def __init__(self, base, attempt, mode=""):
         self.attempt, self.scratch, self.mode = attempt, base / "scratch", mode
         self.file = base / "host" / f"{attempt}.json"
+
+    def ready(self, announcement):
+        return self.attempt
 
     def record(self, intent):
         if self.mode == "refuse":
@@ -94,12 +98,19 @@ def writer(base, call, attempt, mode):
         applied.append(str(self.bundle.root))
         return real(self, *args, **kw)
     evolution.Operation.apply = counted     # observes only
-    function = proposals.write_direct if "concept_id" in call else evolution.reorganize
-    args = [call.pop("concept_id")] if "concept_id" in call else []
+    host, plan = FileHost(base, attempt, mode), None
     try:
-        out = function(Bundle(base / "bundle"), *args, **call, host=FileHost(base, attempt, mode))
+        plan, out = Plan.begin(Bundle(base / "bundle"), host.scratch, call.pop("operation_id"), actor=call["actor"])
+        if plan:
+            step = str(uuid.uuid4())
+            plan.write(None, **call, operation_id=step) if "concept_id" in call else \
+                plan.reorganize(**call, operation_id=step)
+            out = plan.publish([step], host)
     except ValueError as exc:
         out = {"effect": "refused", "raised": str(exc)}
+    finally:
+        if plan:
+            plan.close()
     print(json.dumps({**out, "applied": applied}))
 
 
@@ -107,7 +118,7 @@ def cold(verb, base, attempt):
     """The restarted host: no arguments of the write, only its record. It must not apply anything."""
     def never(*args, **kw):
         raise AssertionError("replayed")
-    evolution.Operation.apply = publication.publish = never
+    evolution.Operation.apply = publication.publish = Plan.begin = never
     base, host = Path(base), FileHost(Path(base), attempt)
     bundle, intent = Bundle(base / "bundle"), json.loads(host.file.read_text())
     print(json.dumps(publication.status(bundle, intent) if verb == "status"
@@ -127,6 +138,7 @@ class Case:
         self.base, self.root = base, base / "bundle"
         for name in ("empty", "scratch", "host"):
             (base / name).mkdir(parents=True)
+        (base / "scratch").chmod(0o700)
         init_bundle(self.root, base / "empty")
         self.git("branch", "-M", "main")
         purpose = self.root / "meta/purpose.md"
@@ -175,13 +187,6 @@ class Case:
                     bases={A: self.sha(A), B: self.sha(B), C: "absent"},
                     operation_id=str(uuid.uuid4()))
 
-    def request(self, call):
-        call = {k: v for k, v in call.items() if k != "operation_id"}
-        if "concept_id" in call:
-            return evolution.write_request(call["concept_id"], base=call["expect_sha256"],
-                                           actor=call["actor"], text=call["text"])
-        return evolution.reorganize_request(**call)
-
     def start(self, call, mode="", wrap=()):
         attempt = str(uuid.uuid4())
         child = subprocess.Popen([*wrap, sys.executable, str(HERE), "--writer", str(self.base),
@@ -200,15 +205,14 @@ class Case:
         return {str(path): (path.lstat().st_mtime_ns, path.read_bytes())
                 for path in self.root.rglob("*") if path.is_file()}
 
-    def status(self, attempt, call):
+    def status(self, attempt):
         before = self.snapshot()
-        out = publication.status(self.bundle, self.intent(attempt), self.request(call))
-        assert publication.status(self.bundle, self.intent(attempt)) == out, "differs without the request"
+        out = publication.status(self.bundle, self.intent(attempt))
         assert self.snapshot() == before, "status changed the bundle"
         return out
 
-    def recover(self, attempt, call):
-        return publication.recover(self.bundle, self.intent(attempt), self.request(call),
+    def recover(self, attempt):
+        return publication.recover(self.bundle, self.intent(attempt),
                                    FileHost(self.base, attempt))
 
     def cold(self, verb, attempt):
@@ -259,10 +263,10 @@ def kill(child):
     child.wait()
 
 
-def quiet(case, attempt, call):
+def quiet(case, attempt):
     """Wait until no process holds the review lock (the late git child has ended)."""
     wait(lambda: "review lock" not in publication.status(
-        case.bundle, case.intent(attempt), case.request(call)).get("message", ""))
+        case.bundle, case.intent(attempt)).get("message", ""))
 
 
 # --- checks ---------------------------------------------------------------------------------------
@@ -289,36 +293,36 @@ def published_with_drafts_and_proposals(case):
     assert json.loads(case.git("cat-file", "blob", epoch))["commit"] == main
     intent = case.intent(attempt)
     assert (intent["phase"], intent["outcome"]) == ("settled", "published")
-    assert intent["memory"] == {"length": len(ledger), "sha256": evolution.digest(ledger)}
+    # Proposals were pending on a ledger HEAD did not have: none of that is the plan's to replace.
+    assert intent["memory"] == {"length": 0, "sha256": evolution.digest(b"")}
     assert intent["log"] == {"length": len(log), "sha256": evolution.digest(log)}
     assert len(json.dumps(intent)) < 1500 and "Two" not in json.dumps(intent)
     committed = case.git("show", f"HEAD:{LEDGER}")
-    assert committed.startswith(ledger) and committed == case.read(LEDGER)
-    assert committed[len(ledger):].count(b"\n") == 3        # its own receipts, nothing else
+    assert committed.count(b"\n") == 3 == committed.count(call["operation_id"].encode())
+    assert ledger.count(b"\n") == 2 and case.read(LEDGER) == committed + ledger     # after it, once
     assert all(p.read_bytes() == data for p, data in kept.items())
     assert case.git("diff", "--cached") == staged
     assert case.read(f"{A}.md") is None and b"/core/deep/c.md" in case.read(f"{B}.md")
-    assert case.status(attempt, call)["settlement"] == "settled"
-    assert publication.operation_status(case.bundle, call["operation_id"], case.request(call))["commit"] == main
-    replay = evolution.reorganize(case.bundle, **call)
-    assert replay["replayed"] and replay["commit"] == main and case.refs() == (main, epoch)
+    assert case.status(attempt)["settlement"] == "settled"
+    again, _ = case.run(call)       # the same plan ID never publishes twice
+    assert "already used" in again["raised"] and not again["applied"] and case.refs() == (main, epoch)
     # The next publication, a merge, and an ordinary one in place still work on top.
     merge = dict(action="merge", source=C, destination=B, actor=ACTOR,
                  bases={C: case.sha(C), B: case.sha(B)}, operation_id=str(uuid.uuid4()))
     # (B links to C, so its link follows the text into B itself.)
     out, _ = case.run(merge)
     assert out["effect"] == "committed" and out["settlement"] == "settled", out
-    assert case.status(attempt, call)["files"][f"{B}.md"] == "superseded"
-    assert case.status(attempt, call)["effect"] == "committed"
+    assert case.status(attempt)["files"][f"{B}.md"] == "superseded"
+    assert case.status(attempt)["effect"] == "committed"
 
 
 def single_write_and_noop(case):
     call = dict(concept_id="notes/w", expect_sha256="absent", text="Fictional.", actor=ACTOR,
                 operation_id=str(uuid.uuid4()))
     out, attempt = case.run(call)
-    assert out["effect"] == "committed" and out["id"] == "notes/w" and not out["replayed"]
-    assert out["sha256"] == case.sha("notes/w")
-    assert case.status(attempt, call)["outcome"] == "published"
+    assert out["effect"] == "committed" and not out["replayed"]
+    assert out["versions"] == {"notes/w": case.sha("notes/w")}
+    assert case.status(attempt)["outcome"] == "published"
     refs = case.refs()
     out, attempt = case.run({**call, "expect_sha256": case.sha("notes/w"), "operation_id": str(uuid.uuid4())})
     assert out["effect"] == "no-op" and case.refs() == refs
@@ -332,13 +336,11 @@ def killed_after_intent(case):
     assert out is None and case.refs() == before and case.git("status", "--porcelain") == tree
     intent = case.intent(attempt)
     assert (intent["phase"], intent["outcome"]) == ("intent", "unknown")
-    assert case.status(attempt, call)["effect"] == "uncertain"
-    seen = publication.operation_status(case.bundle, call["operation_id"], case.request(call))
-    assert seen["effect"] == "uncertain" and "does not prove" in seen["message"]
+    assert case.status(attempt)["effect"] == "uncertain"
     late = "\n".join(("start", f"update {publication.EPOCH} {intent['epoch']['new']} {intent['epoch']['old']}",
                       f"update refs/heads/main {intent['new']} {intent['old']}", "commit", ""))
     for _ in range(2):
-        out = case.recover(attempt, call)
+        out = case.recover(attempt)
         assert (out["effect"], out["outcome"], out["receipts"]) == ("refused", "not-published", []), out
     assert case.intent(attempt)["outcome"] == "not-published"
     assert case.refs()[0] == before[0] and case.git("status", "--porcelain") == tree
@@ -347,10 +349,10 @@ def killed_after_intent(case):
     assert subprocess.run(["git", "-C", str(case.root), "update-ref", "--stdin"], input=late.encode(),
                           capture_output=True).returncode != 0
     assert case.refs() == fenced
-    # The same request, a new attempt. The first attempt stays not published.
+    # The same plan, staged again, and a new attempt. The first attempt stays not published.
     out, _ = case.run(call)
     assert out["effect"] == "committed"
-    first = case.status(attempt, call)
+    first = case.status(attempt)
     assert first["outcome"] == "not-published" and first["receipts"] == [case.rev()]
 
 
@@ -361,7 +363,7 @@ def overtaken_attempt(case):
     other = dict(concept_id="notes/w", expect_sha256="absent", text="Other.", actor=ACTOR,
                  operation_id=str(uuid.uuid4()))
     assert case.run(other)[0]["effect"] == "committed"
-    out = case.status(attempt, call)
+    out = case.status(attempt)
     assert (out["outcome"], out["receipts"]) == ("not-published", [])
 
 
@@ -371,12 +373,12 @@ def late_child_lands(case):
     with case.held_at("reference-transaction", on_refs("prepared"), call) as (child, attempt, _):
         kill(child)
         for ask in (case.status, case.recover):
-            out = ask(attempt, call)
+            out = ask(attempt)
             assert out["effect"] == "uncertain" and "review lock" in out["message"], out
         assert case.refs() == before
         case.release()
-        quiet(case, attempt, call)
-    out = case.status(attempt, call)
+        quiet(case, attempt)
+    out = case.status(attempt)
     assert (out["outcome"], out["settlement"]) == ("published", "pending"), out
     assert case.read(f"{A}.md") is not None and case.read(f"{C}.md") is None
     # Until the files follow, no direct write may build on them. A proposal may still be filed.
@@ -385,12 +387,13 @@ def late_child_lands(case):
     assert between["effect"] == "uncertain" and "committed prefix is missing" in between["message"]
     ledger = case.read(LEDGER)
     filed = case.propose("Third")
-    row = case.read(LEDGER)[len(ledger):]
-    out = case.recover(attempt, call)
+    row = case.read(LEDGER)
+    assert row.startswith(ledger) and len(row) > len(ledger)
+    out = case.recover(attempt)
     assert (out["outcome"], out["settlement"]) == ("published", "settled"), out
     assert case.git("status", "--porcelain").split(b"\n")[:-1] == [
         b" M meta/memory.jsonl", b"?? proposals/"]
-    assert case.recover(attempt, call)["settlement"] == "settled"
+    assert case.recover(attempt)["settlement"] == "settled"
     assert row and case.read(LEDGER) == case.git("show", f"HEAD:{LEDGER}") + row and filed.exists()
 
 
@@ -400,7 +403,7 @@ def late_edits_survive(case):
     with case.held_at("reference-transaction", on_refs("committed"), call) as (child, attempt, _):
         kill(child)
         case.release()
-        quiet(case, attempt, call)
+        quiet(case, attempt)
     page, log = case.root / f"{B}.md", case.root / "log.md"
     draft = page.read_bytes() + b"\nEditor draft.\n"
     page.write_bytes(draft)
@@ -413,10 +416,11 @@ def late_edits_survive(case):
     old_ledger = case.read(LEDGER)
     memory.record(case.bundle, "propose", actor=ACTOR, proposal="late", target="charter",
                   action="update", content_sha256="0" * 64)
-    row = case.read(LEDGER)[len(old_ledger):]
+    row = case.read(LEDGER)
+    assert row.startswith(old_ledger) and row != old_ledger
     with open(log, "ab") as fh:
         fh.write(b"\n- owner: later line\n")
-    out = case.recover(attempt, call)
+    out = case.recover(attempt)
     assert (out["outcome"], out["settlement"]) == ("published", "diverged"), out
     assert out["files"][f"{B}.md"] == "diverged" and page.read_bytes() == draft
     assert out["index"][f"{A}.md"] == "diverged" and case.git("ls-files", "-s", "--", f"{A}.md") == staged
@@ -424,7 +428,7 @@ def late_edits_survive(case):
     assert case.git("ls-files", "-s", "--", f"{C}.md")
     assert case.read(LEDGER) == case.git("show", f"HEAD:{LEDGER}") + row
     assert case.read("log.md") == case.git("show", "HEAD:log.md") + b"\n- owner: later line\n"
-    assert case.status(attempt, call)["settlement"] == "diverged"
+    assert case.status(attempt)["settlement"] == "diverged"
 
 
 def killed_while_settling(case):
@@ -433,16 +437,15 @@ def killed_while_settling(case):
     with case.held_at("post-index-change", ":", call) as (child, attempt, _):
         kill(child)
         case.release()
-        quiet(case, attempt, call)
-    out = case.status(attempt, call)
+        quiet(case, attempt)
+    out = case.status(attempt)
     assert out["settlement"] == "pending" and out["files"][LEDGER] == "old", out
     assert out["files"][f"{A}.md"] == "new" and set(out["index"].values()) == {"new"}
     # An unrelated owner commit in between does not strand it.
     (case.root / "notes/free.md").write_text("---\ntype: Memory\ntitle: F\ndescription: F\n---\nOwner.\n")
     case.git("commit", "-qm", "owner", "--", "notes/free.md")
-    assert case.recover(attempt, call)["settlement"] == "settled"
-    assert publication.operation_status(case.bundle, call["operation_id"],
-                                        case.request(call))["commit"] == case.rev("HEAD^")
+    assert case.recover(attempt)["settlement"] == "settled"
+    assert case.status(attempt)["commit"] == case.rev("HEAD^")
 
 
 def killed_git_leaves_locks(case):
@@ -450,11 +453,11 @@ def killed_git_leaves_locks(case):
     call, before = case.split(), case.refs()
     with case.held_at("reference-transaction", on_refs("prepared"), call) as (child, attempt, pid):
         os.kill(pid, signal.SIGKILL)
-        assert "review lock" in case.status(attempt, call)["message"]
+        assert "review lock" in case.status(attempt)["message"]
         case.release()
         out = json.loads(child.communicate(timeout=30)[0])
     assert out["effect"] == "uncertain" and "fenced" in out["message"], out
-    assert case.recover(attempt, call)["effect"] == "uncertain"
+    assert case.recover(attempt)["effect"] == "uncertain"
     assert case.refs() == before and (case.root / ".git/refs/heads/main.lock").exists()
 
 
@@ -471,7 +474,7 @@ def mixed_refs(case):
         return "SKIP: strace may not trace here"
     main, epoch = case.refs()
     assert main == before[0] and epoch == case.intent(attempt)["epoch"]["new"], (before, main, epoch, out)
-    for seen in (out, case.status(attempt, call), case.recover(attempt, call)):
+    for seen in (out, case.status(attempt), case.recover(attempt)):
         assert seen["effect"] == "uncertain" and "mixed refs" in seen["message"], seen
     assert case.refs() == (main, epoch)
     again, _ = case.run({**call, "operation_id": str(uuid.uuid4())})
@@ -481,7 +484,7 @@ def mixed_refs(case):
     call = other.split()
     _, attempt = other.run(call, "die")
     other.git("update-ref", "refs/heads/main", other.intent(attempt)["new"])
-    for seen in (other.status(attempt, call), other.recover(attempt, call)):
+    for seen in (other.status(attempt), other.recover(attempt)):
         assert seen["effect"] == "uncertain" and "mixed refs" in seen["message"], seen
 
 
@@ -515,7 +518,7 @@ def refused_before_refs(case):
     case.git("checkout", "-q", "--", ".", ":!" + LEDGER)
     draft = case.root / "notes/linker.md"
     draft.write_text("---\ntype: Memory\ntitle: L\ndescription: L\n---\nSee [a](a.md).\n")
-    assert "backlink notes/linker" in untouched(case.move())[0]["raised"]
+    assert "notes/linker links to" in untouched(case.move())[0]["raised"]
     draft.unlink()
     proposals.propose(case.bundle, evolution.minimal_metadata(A, "Edit."), "Edit.", A, "update",
                       "queue", actor=ACTOR)
@@ -531,31 +534,31 @@ def changes_during_record(case):
     assert case.read(LEDGER) == ledger and case.intent(attempt)["outcome"] == "not-published"
     case.git("restore", f"{A}.md")
     out, attempt = case.run(call, "file")
-    assert out["settlement"] == "settled" and case.intent(attempt)["memory"]["length"] == len(ledger), out
+    assert out["settlement"] == "settled" and case.intent(attempt)["memory"]["length"] == 0, out
     committed = case.git("show", f"HEAD:{LEDGER}")
-    assert b'"late"' not in committed and case.read(LEDGER).startswith(committed)
-    assert case.read(LEDGER)[len(committed):].count(b'"late"') == 1
+    assert case.read(LEDGER).startswith(committed + ledger) and b'"late"' not in committed
+    assert case.read(LEDGER)[len(committed + ledger):].count(b'"late"') == 1
 
 
 def intent_is_bound(case):
-    """Another request, or an altered intent, is refused rather than answered."""
+    """An altered intent is refused rather than answered."""
     call = case.split()
     _, attempt = case.run(call)
-    intent, request = case.intent(attempt), case.request(call)
+    intent = case.intent(attempt)
     zero = {"length": 0, "sha256": evolution.digest(b"")}
-    for changed, asked in ((intent, {**request, "actor": "other/1"}), ({**intent, "memory": zero}, request),
-                           ({**intent, "attempt": str(uuid.uuid4())}, request), ({}, request)):
+    for changed in ({**intent, "log": zero}, {**intent, "attempt": str(uuid.uuid4())}, {}):
         for ask in (publication.status, publication.recover):
             try:
-                ask(case.bundle, changed, asked)
+                ask(case.bundle, changed)
             except ValueError:
                 continue
-            raise AssertionError("answered a request it cannot verify")
+            raise AssertionError("answered an intent it cannot verify")
     # A ledger cut inside the published rows is not "old plus later rows".
     whole = case.read(LEDGER)
-    for cut in (whole[:-1], whole[:intent["memory"]["length"] + 9]):
+    committed = case.git("show", f"HEAD:{LEDGER}")
+    for cut in (committed[:-1], committed[:intent["memory"]["length"] + 9]):
         (case.root / LEDGER).write_bytes(cut)
-        assert case.recover(attempt, call)["files"][LEDGER] == "diverged" and case.read(LEDGER) == cut
+        assert case.recover(attempt)["files"][LEDGER] == "diverged" and case.read(LEDGER) == cut
 
 
 def cold_restart_before_refs(case):
@@ -603,14 +606,14 @@ def cold_restart_after_refs(case):
              lambda: reorganize("delete", "notes/moved", "notes/w", A),
              lambda: reorganize("delete", "notes/free", None))
     for number, step in enumerate(steps):
-        case.propose(f"Step {number}")          # a pending row rides along in the commit
+        case.propose(f"Step {number}")          # a pending row stays after the commit's
         call = {"operation_id": str(uuid.uuid4()), **step()}
         attempt = published_then_killed(case, call)
-        main, warm = case.rev(), case.status(attempt, call)
+        main, warm = case.rev(), case.status(attempt)
         assert case.intent(attempt)["phase"] == "intent" and case.cold("status", attempt) == warm
         out = case.cold("recover", attempt)
         assert (out["outcome"], out["settlement"], out["commit"]) == ("published", "settled", main), out
-        assert out["bases"] == case.status(attempt, call)["bases"] and case.rev() == main
+        assert out["bases"] == case.status(attempt)["bases"] and case.rev() == main
         assert case.intent(attempt)["phase"] == "settled"
         changed = case.git("diff", "--name-only", "HEAD", "--", ".", ":!" + LEDGER)
         assert not changed and not case.git("diff", "--cached", "--name-only"), changed
@@ -632,7 +635,7 @@ def altered_intent_is_refused_cold(case):
             oid = publication._epoch_oid(case.bundle, new, "published")
             return {**new, "epoch": {**new["epoch"], "new": oid}}
         altered = [{**intent, key: value} for key, value in (
-            ("version", 2), ("version", True), ("attempt", other), ("operation_id", other),
+            ("version", 1), ("version", True), ("attempt", other), ("operation_id", other),
             ("operation_id", None), ("request", "0" * 64), ("request", None), ("ref", "refs/heads/side"),
             ("old", intent["new"]), ("new", intent["old"]), ("plan", "0" * 64), ("phase", "done"),
             ("phase", "settled" if intent["phase"] == "intent" else "intent"), ("outcome", "not-published"),
@@ -697,8 +700,8 @@ def published_then_killed(case, call):
     with case.held_at("reference-transaction", on_refs("committed"), call) as (child, attempt, _):
         kill(child)
         case.release()
-        quiet(case, attempt, call)
-    assert case.status(attempt, call)["settlement"] == "pending"
+        quiet(case, attempt)
+    assert case.status(attempt)["settlement"] == "pending"
     return attempt
 
 
@@ -739,7 +742,7 @@ def owner_verbs_during_settlement(case):
     verbs = owner_verbs(case)
     failed = []
 
-    def all_refuse(attempt, call):
+    def all_refuse(attempt):
         for name, verb in verbs.items():
             before, main = case.snapshot(), case.rev()
             try:
@@ -760,25 +763,25 @@ def owner_verbs_during_settlement(case):
         (case.root / "meta/extra.json").unlink()
         assert not failed, failed
         assert case.snapshot() == before
-        assert case.recover(attempt, call)["settlement"] == "settled"
+        assert case.recover(attempt)["settlement"] == "settled"
 
     call = case.split()
     assert not case.git("ls-files", "--", LEDGER)
     attempt = published_then_killed(case, call)
-    all_refuse(attempt, call)
+    all_refuse(attempt)
     assert case.git("ls-files", "--", LEDGER)
     queued = next((case.root / "proposals").glob("*.md"))
     proposals.reject(case.bundle, f"proposals/{queued.stem}", "fictional", as_actor="human:fixture")
     second = dict(concept_id="notes/w", expect_sha256="absent", text="Second.", actor=ACTOR,
                   operation_id=str(uuid.uuid4()))
-    all_refuse(published_then_killed(case, second), second)
+    all_refuse(published_then_killed(case, second))
     for name, verb in verbs.items():
         main = case.rev()
         verb()
         assert case.rev("HEAD^") == main, name
-        assert case.status(attempt, call)["settlement"] == "settled", name
+        assert case.status(attempt)["settlement"] == "settled", name
     assert case.read(f"{C}.md") == case.git("show", f"HEAD:{C}.md")
-    assert publication.recover(case.bundle, case.intent(attempt), case.request(call))["effect"] == "committed"
+    assert publication.recover(case.bundle, case.intent(attempt))["effect"] == "committed"
 
 
 def restore(case, *rels):
@@ -820,7 +823,7 @@ def restored_ledger_is_not_settled(case):
                     or attempt not in said or case.snapshot() != before or case.refs() != refs:
                 failed.append(f"{name}: {said[:60]!r}, A back: "
                               f"{f'{A}.md'.encode() in case.git('ls-tree', '-r', '--name-only', 'HEAD')}, "
-                              f"status {case.status(attempt, call)['settlement']}")
+                              f"status {case.status(attempt)['settlement']}")
                 case.git("reset", "-q", "--soft", published)
         assert not failed, "\n".join(failed)
 
@@ -843,7 +846,7 @@ def restored_ledger_is_not_settled(case):
     case.git("commit", "-qm", "owner", "--allow-empty", "--only")
     published = case.rev()
     all_refuse()
-    assert case.recover(attempt, call)["settlement"] == "settled"
+    assert case.recover(attempt)["settlement"] == "settled"
     assert case.git("ls-files", "-s", "--", "notes/free.md") == staged and free.read_bytes() == draft
     case.git("reset", "-q", "--", "notes/free.md")
     del verbs["accept"], verbs["_commit"]      # the proposal and the draft are gone by then
@@ -851,7 +854,7 @@ def restored_ledger_is_not_settled(case):
         main = case.rev()
         verb()
         assert case.rev("HEAD^") == main, name
-        assert case.status(attempt, call)["settlement"] == "settled", name
+        assert case.status(attempt)["settlement"] == "settled", name
     assert case.read(f"{A}.md") is None and case.read(f"{C}.md") == case.git("show", f"HEAD:{C}.md")
 
 
@@ -877,7 +880,7 @@ def settled_publication_blocks_nothing(case):
     case.git("add", f"{B}.md")
     add()
     assert case.git("show", f"HEAD:{B}.md") == page.read_bytes()
-    assert case.status(attempt, call)["files"][f"{B}.md"] == "superseded"
+    assert case.status(attempt)["files"][f"{B}.md"] == "superseded"
 
     call.update(expect_sha256=case.sha(B), operation_id=str(uuid.uuid4()))
     old = page.read_bytes()
@@ -895,7 +898,7 @@ def settled_publication_blocks_nothing(case):
     assert case.snapshot() == before
     # The attempt is settled, so recover does not take the undo away, however often it is asked.
     for _ in range(2):
-        for out in (case.recover(attempt, call), case.cold("recover", attempt), case.status(attempt, call)):
+        for out in (case.recover(attempt), case.cold("recover", attempt), case.status(attempt)):
             assert (out["settlement"], out["index"][f"{B}.md"]) == ("diverged", "old"), out
         assert case.snapshot() == before and case.intent(attempt)["phase"] == "diverged"
     case.git("commit", "-qm", "owner takes it back", "--", f"{B}.md")
@@ -932,7 +935,7 @@ def owner_verbs_wait_for_a_publication(case):
             done.result(timeout=30)
         assert not early, f"{name} did not wait"
         assert out["settlement"] == "settled" and out["commit"] == main == case.rev("HEAD^"), (name, out)
-        assert case.status(attempt, call)["settlement"] == "settled", name
+        assert case.status(attempt)["settlement"] == "settled", name
 
 
 def lost_receipts_are_reported(case):
@@ -943,7 +946,7 @@ def lost_receipts_are_reported(case):
     assert LEDGER.encode() not in case.git("ls-tree", "-r", "--name-only", "HEAD")
     main, tree = case.rev(), case.git("status", "--porcelain")
     pages = {rel: case.read(rel) for rel in (f"{A}.md", f"{B}.md", LEDGER, "log.md")}
-    for out in (case.status(attempt, call), case.recover(attempt, call), case.status(attempt, call)):
+    for out in (case.status(attempt), case.recover(attempt), case.status(attempt)):
         assert (out["outcome"], out["settlement"]) == ("published", "diverged"), out
         assert out["files"][LEDGER] == "lost" and out["files"][f"{A}.md"] == "superseded", out
     assert case.intent(attempt)["phase"] == "diverged"
@@ -1020,7 +1023,7 @@ def pruned_attempt_is_closed_by_refs(case):
         for _ in range(2):
             out = case.cold("recover", attempt)
             assert (out["outcome"], out["receipts"], out["recorded"]) == ("not-published", [], True), out
-        assert case.status(attempt, call)["outcome"] == "not-published"
+        assert case.status(attempt)["outcome"] == "not-published"
         assert case.intent(attempt)["phase"] == "fenced"
         assert case.rev() == main and case.git("status", "--porcelain") == tree     # nothing overlaid
 
@@ -1030,13 +1033,11 @@ def pruned_attempt_is_closed_by_refs(case):
     assert out["effect"] == "uncertain" and "recover() settles" in out["message"], out
     assert "SAME" in out["way_out"]
     # What can still be checked is checked.
-    for changed, asked in ((case.intent(first), {**case.request(call), "actor": "other/1"}),
-                           ({**case.intent(first), "attempt": str(uuid.uuid4())}, None)):
-        try:
-            publication.recover(case.bundle, changed, asked)
-        except ValueError:
-            continue
-        raise AssertionError("answered a request it cannot verify")
+    try:
+        publication.recover(case.bundle, {**case.intent(first), "attempt": str(uuid.uuid4())})
+        raise AssertionError("answered an intent it cannot verify")
+    except ValueError:
+        pass
     # A leftover lock of a killed git: the fence cannot be made, so nothing is concluded.
     lock = case.root / ".git/refs/heads/main.lock"
     lock.touch()
@@ -1062,11 +1063,11 @@ def pruned_attempt_is_closed_by_refs(case):
     assert case.run(other_write(case))[0]["effect"] == "committed"
     prune(case, overtaken)
     closed(overtaken)
-    # The advice given: the original request, the same operation_id, a new attempt. It lands once.
+    # The advice given: the same steps, the same plan_id, a new attempt. It lands once.
     out, _ = case.run(call)
     assert out["effect"] == "committed" and out["settlement"] == "settled", out
     again, _ = case.run(call)
-    assert again["replayed"] and again["commit"] == out["commit"]
+    assert "already used" in again["raised"] and case.rev() == out["commit"]
     # The operation is on the branch now, so a commit that is gone may have been a copy of it.
     held_cold(case, overtaken, "contradictory evidence")
 
@@ -1149,7 +1150,7 @@ def missing_commit_proves_nothing(case):
         prune(other, attempt)
         held_cold(other, attempt, "review lock")
         other.release()
-        quiet(other, attempt, call)
+        quiet(other, attempt)
     assert other.refs() == (other.intent(attempt)["new"], other.intent(attempt)["epoch"]["new"])
     held_cold(other, attempt, "damaged: branch and epoch say published")
 
@@ -1186,7 +1187,7 @@ def history_moved_off_first_parent(case):
         refs = case.refs()
         write = dict(concept_id="notes/w", expect_sha256="absent", text="Other.", actor=ACTOR,
                      operation_id=str(uuid.uuid4()))
-        for seen in (case.status(attempt, call), case.recover(attempt, call), case.run(write)[0]):
+        for seen in (case.status(attempt), case.recover(attempt), case.run(write)[0]):
             assert seen["effect"] == "uncertain" and "first-parent" in seen["message"], seen
         assert case.refs() == refs
 
@@ -1196,7 +1197,7 @@ def history_moved_off_first_parent(case):
                                       expect_sha256="absent", text="In place.")
     assert in_place["effect"] == "committed"
     case.git("reset", "-q", "--hard", published)
-    assert case.status(attempt, call)["settlement"] == "settled"
+    assert case.status(attempt)["settlement"] == "settled"
     # As after a pull request merge: the commit is an ancestor, by the second parent.
     case.git("checkout", "-qb", "upstream", base)
     case.git("commit", "-q", "--allow-empty", "-m", "upstream")
@@ -1208,7 +1209,7 @@ def history_moved_off_first_parent(case):
     # The same merge made from the published side keeps the line.
     case.git("reset", "-q", "--hard", published)
     case.git("merge", "-q", "--no-ff", "-m", "merge upstream here", "upstream^")
-    assert case.status(attempt, call)["settlement"] == "settled"
+    assert case.status(attempt)["settlement"] == "settled"
     write = dict(concept_id="notes/w", expect_sha256="absent", text="Other.", actor=ACTOR,
                  operation_id=str(uuid.uuid4()))
     assert case.run(write)[0]["settlement"] == "settled"

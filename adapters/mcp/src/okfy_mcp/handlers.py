@@ -975,7 +975,8 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
             content: str | None = None, patch: list[dict] | None = None,
             note: str = "", evidence: dict | None = None,
             session: Session | None = None, operation_id: str | None = None,
-            write_origin: dict | None = None, host=None) -> dict:
+            write_origin: dict | None = None, write=None,
+            propose: bool = True) -> dict:
     """Write a concept against the sha256 the agent read. The bundle's
     write policy decides where it goes, not the agent. With type routing, a type in the direct
     lane lands at once (`channel: "direct"`, with the new file's `sha256`);
@@ -992,9 +993,9 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
     process's own session trace, whether the concept was shown here
     (`target_shown`) and at this very sha256 (`base_shown`).
 
-    `host` (`okfy_mcp.publication_host.StdioHost`): publish through it, or refuse.
-    Nothing is ever filed as a proposal then: the host holds no intent for one, so
-    after a lost result it could only file it again."""
+    `write` and `propose=False`: a step of a plan (`okfy.plan.Plan.write`, with
+    `t` the plan's own bundle). Nothing is ever filed as a proposal then: it would
+    be filed in a clone that is thrown away."""
     if t.is_workspace:
         return {"error": E_WRITE_WORKSPACE,
                 "message": f"{E_WRITE_WORKSPACE}: write targets a single "
@@ -1003,8 +1004,7 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
                 "way_out": "point the server at the target member bundle's "
                           "own path, not the workspace"}
     create = expect_sha256 == proposals.ABSENT
-    if host is not None:
-        host.require_attempt()
+    if not propose:
         policy = checked_direct_policy(t.bundle)
         if isinstance(policy, PathPolicy) and concept_id in policy.proposal_only:
             return {"error": proposals.E_DIRECT_LANE,
@@ -1018,10 +1018,10 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
         observed["base_shown"] = None if create else (
             {"id": concept_id, "sha256": expect_sha256} in observed["read_set"])
     try:
-        out = proposals.write_direct(
+        out = (write or proposals.write_direct)(
             t.bundle, concept_id, actor=actor, expect_sha256=expect_sha256,
             text=content or None, patch=patch, note=note, observed=observed,
-            evidence=evidence, operation_id=operation_id, write_origin=write_origin, host=host,
+            evidence=evidence, operation_id=operation_id, write_origin=write_origin,
             archetype=functools.partial(_schema, t.bundle))
     except ValueError as e:
         env = _refusal_envelope(e)
@@ -1031,7 +1031,7 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
             # who moved it and when, from git, so the refused writer can
             # decide without a second call (okfy_diff shows the change)
             env.update(history.last_change(t.bundle, concept_id))
-        if host is not None or env["error"] not in (
+        if not propose or env["error"] not in (
                 proposals.E_DIRECT_LANE, proposals.E_DIRECT_DISABLED):
             return env
         out = h_propose(t, target=concept_id,

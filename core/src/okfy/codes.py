@@ -105,18 +105,23 @@ CODES: dict[str, dict] = {
     },
     "E_PUBLICATION_INTENT": {
         "kind": "error",
-        "summary": "the host did not store the intent of a published memory write; no ref was touched",
-        "way_out": "restore the host's storage, then retry with a new attempt",
+        "summary": "the host did not store the intent of a published memory plan; no ref was touched",
+        "way_out": "recover the attempt if its intent may be stored; then stage the plan again",
+    },
+    "E_PUBLICATION_READY": {
+        "kind": "error",
+        "summary": "a memory plan was ready to publish, but the host opened no attempt for it; nothing can publish it any more",
+        "way_out": "stage the plan again when the host can store an attempt",
     },
     "E_PUBLICATION_LEDGER_UNREADABLE": {
         "kind": "error",
-        "summary": "a published memory write stopped before its intent: uncommitted rows of meta/memory.jsonl cannot be read, and nothing else was found in the way",
-        "way_out": "recover any outstanding intent, then read okfy.publication.ledger_state: reconcile moves a torn fragment, the owner settles anything else; then send the same request with a new attempt",
+        "summary": "a memory plan was not begun or not published: uncommitted rows of meta/memory.jsonl cannot be read, and nothing else was found in the way",
+        "way_out": "recover any outstanding intent, then read okfy.publication.ledger_state: reconcile moves a torn fragment, the owner settles anything else; then stage the plan again",
     },
     "E_PUBLICATION_NOT_PUBLISHED": {
         "kind": "error",
         "summary": "this publication attempt did not move the branch and, by the epoch ref, no longer can",
-        "way_out": "if receipts is empty, send the same request again with a new attempt",
+        "way_out": "if receipts is empty, stage the plan again and publish it with a new attempt",
     },
     "E_PUBLICATION_PENDING": {
         "kind": "error",
@@ -125,8 +130,8 @@ CODES: dict[str, dict] = {
     },
     "E_PUBLICATION_PREPARE": {
         "kind": "error",
-        "summary": "the isolated apply of a published memory write did not commit; the live bundle is unchanged",
-        "way_out": "inspect the precondition the message names before retrying",
+        "summary": "a step of a memory plan did not finish in its private clone, or the plan's commit could not be made; the live bundle is unchanged",
+        "way_out": "discard the plan, inspect what the message names, then stage it again",
     },
     "E_MEMORY_UNCERTAIN": {
         "kind": "error",

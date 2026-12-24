@@ -231,22 +231,48 @@ other writers or stores, and no idempotency promise for proposals.
 
 ## Publishing by Git refs (host)
 
-A direct write commits in the live worktree, so a crash can leave files changed and no commit.
-A Python caller that can store a small record may pass `host=` to `proposals.write_direct` or
-`evolution.reorganize` (path routing only; the CLI passes none, `okfy-mcp` only on a
-[private host connection](../adapters/mcp/README.md#private-publication-host-stdio)). Planning
-and every check above still run on the live bundle. Then:
+A direct write commits in the live worktree, so a crash can leave files changed and no commit, and
+several writes that belong together are several commits. A Python caller that can store a small record
+may stage them as one plan instead and publish it as **one commit, or not at all** (path routing only;
+the CLI has no plans, `okfy-mcp` only on a
+[private host connection](../adapters/mcp/README.md#private-publication-host-stdio)):
 
-1. `Operation.apply` runs **once**, in a private `git clone --no-local --no-hardlinks` of the
-   verified base. Pending proposal rows of the live `meta/memory.jsonl` are put in the clone's
-   file first, because a direct commit carries them; the commit is checked to hold them byte for
-   byte plus only its own receipts. The commit is fetched, and `Operation.verify` runs again in
-   the live repository. No ref names it yet.
-2. `host.record(intent)` stores the intent. Nothing live has changed up to here.
-3. One ref transaction moves the branch from old to new **and** the epoch ref from its old value.
-4. Pages, `log.md` and the index go forward, `meta/memory.jsonl` last. While that is pending,
+```python
+plan, answer = Plan.begin(bundle, scratch, plan_id, actor=actor)    # okfy.plan; plan is None: answer says why
+plan.write(None, "notes/a", actor=actor, expect_sha256=..., text=..., operation_id=step_1)
+plan.reorganize(action="move", source=..., destination=..., bases=..., actor=actor, operation_id=step_2)
+answer = plan.publish([step_1, step_2], host)                       # or plan.close()
+```
+
+1. `begin` checks the live bundle and makes a private `git clone --no-local --no-hardlinks` of the
+   branch head below `scratch`, a directory of this user with mode 0700 outside the bundle. The clone
+   has committed bytes only: no draft, no staged edit, no pending proposal row or salvage record.
+2. Each step is the ordinary direct write or reorganize there, with all its checks and an
+   `operation_id` of its own. It answers `effect: "staged"`, `persisted: false` and no commit, or
+   `no-op`. Later steps see earlier ones, so a page may be changed twice, each time from its last
+   version. A refused step leaves the earlier ones staged.
+3. `publish` takes the review lock and looks at the live bundle again: same branch and head, same
+   write policy, every page of the plan and `core/` as committed, no pending proposal, link or
+   supersession in the way of a page the plan retires. It then makes one commit on that head from the
+   final bytes: `Okfy-Operation: <plan_id>` once, and the ledger rows of every step in order under that
+   ID. `PlanOperation.verify` reads it back from the live repository. No ref names it yet.
+4. `host.ready(announcement)` asks the host to open an attempt. **Before this call there is none.**
+   The live bundle is checked again after it.
+5. `host.record(intent)` stores the intent. Nothing live has changed up to here, and everything is
+   checked once more afterwards.
+6. One ref transaction moves the branch from old to new **and** the epoch ref from its old value.
+7. Pages, `log.md` and the index go forward, `meta/memory.jsonl` last. While that is pending,
    direct writes, review decisions and every other OKFy verb that commits refuse, because the
    ledger lacks its committed prefix. Run `recover`; do not restore the ledger by hand.
+
+Pending proposal rows are never part of the commit. They follow it, once and byte for byte, in the
+live ledger, and stay uncommitted there. Salvage records of `log.md` are committed with the plan.
+A plan that ends with the very tree it began with answers `no-op`: no attempt, intent or commit. A page
+that is changed and changed back while another one does change keeps its rows in the commit.
+
+The clone is removed when the plan ends. `begin` also removes one a killed process left in `scratch`,
+but only if it proves to be that: the name, owner and mode, OKFy's exact marker for this very bundle,
+nothing else beside it, and a lock on the marker that no living process holds.
 
 If someone did restore it, its prefix check passes while the index still holds the old pages, and
 the next commit of that index would take the published ones back. So the same verbs, and a new
@@ -268,73 +294,80 @@ with it settles it. Limits:
 * Plain `git commit` is not guarded, and an unreadable epoch is not evidence, so it blocks only
   publications.
 
-A publication is refused, before the clone and again right before the refs, while a merge is in
+A publication is refused, at `begin` and again right before the refs, while a merge is in
 progress (unmerged entries or `MERGE_HEAD`): the index could not follow, and the merge commit
 would put the old pages back.
 
-<a id="unreadable-pending-ledger"></a>**Unreadable pending ledger.** With a `host`, a write or
-reorganize that stops before its intent because uncommitted rows of `meta/memory.jsonl` cannot be read
+<a id="unreadable-pending-ledger"></a>**Unreadable pending ledger.** A plan that is not begun, or stops
+before its attempt, because uncommitted rows of `meta/memory.jsonl` cannot be read
 (torn or complete) answers with its own code:
 `{error:"E_PUBLICATION_LEDGER_UNREADABLE", effect:"uncertain", operation_id, message, way_out}`.
-Match on `error`, never on the texts. This call called no `record`, moved no ref and wrote no file.
+Match on `error`, never on the texts. This call asked the host nothing, moved no ref and wrote no file.
 `effect` stays `uncertain` because nobody can say what the unreadable bytes were. Read `ledger_state`
 next; `reconcile` below moves a torn fragment.
 
 The code is given only when nothing else is in the way. The answer stays `E_MEMORY_UNCERTAIN` when the
 unreadable bytes contain this `operation_id` or stand beside a readable row that is not a pending
-proposal, when a page of the operation or `log.md` differs from HEAD (except for salvage records), when
+proposal, when a page of the plan (at `publish`) or `log.md` differs from HEAD (except for salvage records), when
 the ledger lacks its committed rows, in the file or the index, when a publication is still to be
 settled, when the epoch is unreadable or mixed, and when the operation is committed but cannot be
-verified. A held review lock is waited for, as before. Everything from `record` on, and every answer
-without a `host`, is unchanged.
+verified. A held review lock is waited for, as before. Ordinary
+writes answer `E_MEMORY_UNCERTAIN` for all of this.
 
-**The host.** One object per attempt, for example:
+**The host.** For example:
 
 ```python
 class Host:
-    attempt = "7f9c..."      # a fresh lowercase UUID, stored by the host before the call
-    scratch = Path("...")    # private local directory; never needed for recovery
-    def record(self, intent): ...  # durable before it returns; raise to stop
+    def ready(self, announcement): ...  # open a durable attempt; return its fresh lowercase UUID, or raise
+    def record(self, intent): ...       # durable before it returns; raise to stop
 ```
+
+The announcement is `{version: 1, plan_id, ref, old, new, request, steps, core: {path: sha256}}`, `core`
+as the commit has it. Raising in `ready`, or returning anything else, is `E_PUBLICATION_READY`; in the
+first `record`, `E_PUBLICATION_INTENT`. No ref moves then. The review lock is held meanwhile, so
+neither may call OKFy.
 
 `record` is called before any ref moves and again with the outcome, replacing the earlier
 record. The intent holds no page text:
 
 | Field | Content |
 |---|---|
-| `version`, `attempt`, `operation_id`, `request` | `1`; the attempt; the operation and the digest of its exact request |
+| `version`, `attempt`, `operation_id`, `request` | `2`; the attempt; the plan's ID and the digest of its steps (below) |
 | `ref`, `old`, `new`, `epoch: {old, new}` | the branch and both transitions |
-| `memory`, `log` | `{length, sha256}` of the exact old live `meta/memory.jsonl` and `log.md` |
+| `memory`, `log` | `{length, sha256}` of `meta/memory.jsonl` as committed in `old`, and of the exact old live `log.md` |
 | `plan` | digest over all of the above and the pages' bases and versions |
 | `phase` | `intent`, then `settled`, `pending`, `diverged` or `fenced` |
 | `outcome` | `unknown`, `published` or `not-published` |
 
 **Afterwards**, with the latest intent the host stored:
 
-* `publication.status(bundle, intent, request=None)` changes nothing, not even an index refresh. It
+* `publication.status(bundle, intent)` changes nothing, not even an index refresh. It
   answers `committed` with `settlement`, `files` and `index` per path, `refused` with
-  `outcome: "not-published"`, or `uncertain`.
-* `publication.recover(bundle, intent, request=None, host=None)` moves a published attempt's files
-  forward, or fences an attempt whose refs never moved. It never applies the operation and can be
+  `outcome: "not-published"`, or `uncertain`, then with the names of git's own lock files in `locks` if
+  there are any.
+* `publication.recover(bundle, intent, host=None)` moves a published attempt's files
+  forward, or fences an attempt whose refs never moved. It never applies a step and can be
   repeated. Only an **outstanding** attempt is moved (recorded phase `intent` or `pending`). For a
   closed one (`settled`, `diverged`, `fenced`) it only answers, as `status` does: an old version
   found there is a later act of the owner, reported as `old` in a `diverged` settlement.
-  Sending the write again instead only returns its receipt; it does not settle files.
-* `publication.operation_status(bundle, operation_id, request)` is for a host that lost the
-  intent. It finds the receipt or answers `uncertain`.
+  A plan ID that is already committed is refused by `begin`, whatever the new steps would be.
+* `publication.operation_status(bundle, operation_id, request)` is for an ordinary write whose answer
+  was lost. It finds the receipt or answers `uncertain`.
 
-**Without the original request.** `request` is the original arguments through
-`evolution.write_request` or `evolution.reorganize_request`; pass it if you still have it, and
-another request is then refused. A host that restarted with only its stored intent leaves it out.
-OKFy then reads the changed pages and their bases from the receipts in the intent's own commit
-(`new`) and runs the same `Operation.verify`: operation trailer, the intent's `request` digest in
-every receipt, each page's old and new bytes, and the complete set of changed paths. The result
+**Without the original request.** `request` is the SHA256 of
+`{"bases": {<page>: <its first base>}, "plan": [<request digest of each step that took effect, in order>]}`
+as JSON (ASCII, sorted keys, no spaces). OKFy reads all of that from the rows in the intent's own commit
+(`new`): consecutive rows with one request are one step, and the rows of a page are a chain from its
+old bytes to its new ones. `verify` checks the operation trailer, that digest, the chain
+and the complete set of changed paths, so a commit that leaves out a step is not the plan. The result
 must reproduce the stored `plan` exactly, so an intent altered in any field but `phase` and
 `outcome` is refused. The host's record is what is trusted here: this proves that commit and
 record belong together, not what the original arguments were. If git cannot read the commit or
 one of its objects (but see *Pruned objects* below), or the evidence is ambiguous, the answer is
-`uncertain` and nothing moves. An intent never allows sending the write again; that needs the
-original request. A record whose final `outcome` disagrees with the refs is `uncertain` as well.
+`uncertain` and nothing moves. An intent never allows staging the plan again; that needs the
+original steps. A record whose final `outcome` disagrees with the refs is `uncertain` as well.
+Intents of version 1 (one operation, pending rows in its commit) are refused: settle them with the OKFy
+that wrote them before upgrading.
 
 **When is "not published" a fact?** Not when the receipt is missing: a git process that outlived
 its writer could still move the refs. That child holds the review lock until it exits, so status
@@ -401,7 +434,7 @@ padding after it), a secret-shaped fragment (the reason names only the scanner's
 a merge in progress, an index older than the last publication, a held lock, a deleted `log.md`. The
 owner settles those. The scanner knows whole keys: one cut off by the tear itself may be too short for it.
 
-The next direct write, published or in place, accepts an uncommitted `log.md` that is HEAD's version
+The next direct write or published plan accepts an uncommitted `log.md` that is HEAD's version
 plus only such records, each once and each for a cut in this very ledger, and commits them with its own
 line. Any other uncommitted change of `log.md` stops it as before.
 
@@ -438,8 +471,8 @@ that place (that includes a proposal filed after the cut), when it has a staged 
 not the one in `expected`, during a merge, and while a page, `log.md` or an index entry is still as it
 was before the last publication, or the epoch cannot be read or names a commit off the branch's
 first-parent history. So a host that skipped step 1 is sent back to it. If the ledger is the *only*
-file the publication had not reached, completing it is the same last step `recover` would make, and
-`recover` then answers `settled`. An owner who put a page back to exactly its text from before the last
+file the publication had not reached and no proposal was pending, completing it is the same last step
+`recover` would make, and `recover` then answers `settled`. With pending rows only `recover` can. An owner who put a page back to exactly its text from before the last
 publication is refused as well, and must commit or undo that first. Drafts and other edits do not count.
 
 HEAD, index, file and bytes are compared again right before the append, which goes through the compared
@@ -527,8 +560,8 @@ branch's **first-parent** history, and a commit that is only reachable is not th
   or a cut history), `mixed refs` or `contradictory evidence`. Without the commit the `plan` cannot
   be recomputed; the record's `attempt`, `new` and `epoch` are still bound to each other, the rest
   is taken as the host stored it. An attempt whose epoch chain is gone stays `uncertain`, so
-  recover soon and store the outcome. A host that still has the original request may send it again
-  with the same `operation_id` and a new attempt: at most one of them publishes.
+  recover soon and store the outcome. A host that still has the original steps may stage them again
+  under the same plan ID and publish with a new attempt: at most one of them publishes.
 * *Hooks.* A process that a ref or index hook leaves in the background inherits the review lock.
   Until it exits, status and recover are `uncertain` and every verb that takes the lock waits.
 
@@ -541,8 +574,8 @@ those only while the attempt is still outstanding. Close or reload open pages, a
 OKFy's verbs refuse then, plain git does not, and it would commit the old pages and ledger back.
 
 **Differences from a commit in place.** Hooks run for the ref transaction in the live repository,
-but commit hooks (such as `post-commit`) do not: the commit is made in the clone with hooks off.
-Only the local `user`, `author`, `committer`, `commit` and `gpg` settings are carried to it.
+but commit hooks (such as `post-commit`) do not: the commit is made without `git commit`. It is
+signed when `commit.gpgsign` is set.
 
 Nothing here treats a concept as a system prompt. No sync daemon, host-file
 editor, new access policy or automatic outbound disclosure. Bundle text is data, not authority. Audience and privacy

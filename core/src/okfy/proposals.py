@@ -636,7 +636,15 @@ def _commit(bundle: Bundle, paths: list[str], message: str,
                      capture_output=True)
     if staged.returncode == 0:
         return
-    author = []
+    message, identity = _attributed(message, actor, "\n" if scoped else "\n\n")
+    author = [f"--author={identity[0]} <{identity[1]}>"] if identity else []
+    run_git(bundle.root, "commit", "-q", "--no-verify", *author, "-m", message,
+           *(["--", *paths] if scoped else []), check=True, capture_output=True)
+
+
+def _attributed(message: str, actor: str | None, separator: str) -> tuple[str, tuple[str, str] | None]:
+    """(message with the actor's trailer, the commit author's (name, email) or None for git's own)."""
+    identity = None
     if actor:
         # `check_actor` already refused anything but one printable line; this
         # is the backstop for an actor that reached here another way (a
@@ -644,16 +652,14 @@ def _commit(bundle: Bundle, paths: list[str], message: str,
         # NUL would make `git commit` fail after the files were written.
         actor = "".join(c if c.isprintable() and not c.isspace() else "?"
                         for c in actor)[:MAX_ACTOR_CHARS]
-        separator = "\n" if scoped else "\n\n"
         message = f"{message}{separator}{ACTOR_TRAILER}: {actor}"
         if not actor.startswith("human:"):
             # The email is built from word characters only, so the actor can
             # never choose it; `<` and `>` would end the name early.
             slug = re.sub(r"[^\w.-]+", "-", actor).strip("-") or "agent"
             name = re.sub(r"[<>]", "", actor)
-            author = [f"--author={name} <{slug}@okfy.invalid>"]
-    run_git(bundle.root, "commit", "-q", "--no-verify", *author, "-m", message,
-           *(["--", *paths] if scoped else []), check=True, capture_output=True)
+            identity = name, f"{slug}@okfy.invalid"
+    return message, identity
 
 
 def propose(bundle: Bundle, meta: dict, body: str, target: str | None = None,
@@ -2436,8 +2442,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
 def write_direct(bundle: Bundle, concept_id: str, *, actor: str, expect_sha256: str,
                  text: str | None = None, patch: list[dict] | None = None,
                  note: str = "", observed: dict | None = None,
-                 archetype=None, evidence=None, operation_id=None, write_origin=None,
-                 host=None) -> dict:
+                 archetype=None, evidence=None, operation_id=None, write_origin=None) -> dict:
     """An AGENT's write that lands without review — only for a concept whose
     type `meta/purpose.md` lists under `direct.types`, or whose path is in
     a configured direct prefix. In type routing, anything outside the lane is
@@ -2480,9 +2485,6 @@ def write_direct(bundle: Bundle, concept_id: str, *, actor: str, expect_sha256: 
     is bound to, and forms the commit subject. It is not the ledger's
     `origin`, which stays `agent-direct`.
 
-    `host` (path routing only, an `okfy.publication.Host`): apply in an
-    isolated clone and publish by refs instead of committing in place.
-
     Returns `{persisted, channel: "direct", id, action, sha256, origin}` —
     `sha256` is the new file's, so a second write needs no re-read."""
     actor = check_actor(actor)
@@ -2500,16 +2502,15 @@ def write_direct(bundle: Bundle, concept_id: str, *, actor: str, expect_sha256: 
                 f"{E_DIRECT_TARGET}: a patch edits an existing concept's body, "
                 f"and expect_sha256={ABSENT!r} says {concept_id} does not "
                 "exist — pass content to create it")
-    with review_lock(bundle, direct=True) as lock:
+    with review_lock(bundle, direct=True):
         return _write_direct(bundle, concept_id, actor, expect_sha256, text, hunks,
-                             note, observed, archetype, create, evidence, operation_id, write_origin,
-                             host, lock)
+                             note, observed, archetype, create, evidence, operation_id, write_origin)
 
 
 def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: str,
                   text: str | None, hunks: list[dict] | None, note: str,
                   observed: dict | None, archetype, create: bool, evidence, operation_id,
-                  write_origin=None, host=None, lock=None) -> dict:
+                  write_origin=None) -> dict:
     propose_instead = "file a proposal instead (okfy propose / okfy_propose)"
     policy = checked_direct_policy(bundle)
     by_path = isinstance(policy, PathPolicy)
@@ -2517,8 +2518,6 @@ def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: st
         raise ValueError("operation_id is only supported for direct memory operations")
     if write_origin is not None and (not by_path or concept_id in policy.proposal_only):
         raise ValueError("write_origin is only supported for direct memory operations")
-    if host is not None and (not by_path or concept_id in policy.proposal_only):
-        raise ValueError("host publication is only supported for direct memory operations")
     if by_path:
         from okfy import evolution
         if concept_id in policy.proposal_only:
@@ -2529,9 +2528,6 @@ def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: st
             concept_id, base=expect_sha256, actor=actor, text=text, patch=hunks, note=note,
             evidence=evidence, write_origin=write_origin))
         if operation.result:
-            if host is not None:
-                from okfy import publication
-                publication.name_unreadable_ledger(operation)
             return operation.write_result(concept_id)
     elif policy is None:
         raise ValueError(
@@ -2631,11 +2627,7 @@ def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: st
     if by_path:
         data = frontmatter.serialize(meta, body).encode("utf-8")
         planned = {concept_id: (raw, data)}
-        if host is not None:
-            from okfy import publication
-            publication.publish(operation, host, lock, "write", actor, planned, note, observed)
-        else:
-            operation.apply("write", actor, planned, note, observed)
+        operation.apply("write", actor, planned, note, observed)
         return operation.write_result(concept_id)
     _refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE)
     # The row this write appends must stay readable beside the others: a line

@@ -225,30 +225,44 @@ single bundle — point the server at that member bundle's path for those
 
 For one program that starts `okfy-mcp serve` itself and can store a small record durably. Do not
 set this for a connection whose tool list goes to a model unfiltered. With
-`OKFY_PUBLICATION_SCRATCH=<existing private directory, absolute, outside the bundle>` in the
-server's environment, direct changes are [published by Git refs](../../docs/evolutionary-memory.md#publishing-by-git-refs-host)
-and never committed in place. An unusable value, or `--http`, refuses to start.
+`OKFY_PUBLICATION_SCRATCH=<existing directory, absolute, outside the bundle, yours, mode 0700>` in the
+server's environment, direct changes are staged as plans, [published by Git refs](../../docs/evolutionary-memory.md#publishing-by-git-refs-host)
+as one commit each, and never committed in place. An unusable value, or `--http`, refuses to start.
 
-- `okfy_write` and `okfy_reorganize` list an optional `attempt`: a fresh lowercase UUID the host
-  stored. Without a valid one every call is refused.
+- `okfy_plan_begin(plan_id, actor, write_origin?)` opens the connection's one plan: a private clone of the
+  committed branch. `plan_id` is a fresh lowercase UUID. The answer has `ref`, `old` and `core`, every page under
+  `core/` as `{path, sha256, content}`. If the server was killed, use the same directory next time: `begin`
+  removes a clone that is proved to be a dead one of this bundle.
+- `okfy_write` and `okfy_reorganize` list an optional `plan_id` and need it here; without it every call is
+  refused. `operation_id` is the step's own fresh UUID. The answer is `effect: "staged"` (or `"no-op"`),
+  `persisted: false`, with `step`, `request`, `bases`, `versions` and the staged `core`. **Staged is not
+  published.** `okfy_show` and `okfy_links` with `plan_id` read the staged pages, without it the live ones.
+- `okfy_plan_publish(plan_id, steps)` publishes the whole plan or nothing. `steps` is every step's
+  `operation_id` in order, no-ops included. The plan is closed afterwards, whatever the answer is.
+  `okfy_plan_discard(plan_id)` drops it. A plan ends with its connection.
 - Nothing on this connection files a proposal, because there would be no intent to recover it by.
   `okfy_propose` is not listed and cannot be called, and `okfy_write` refuses a proposal-only
   concept (`E_DIRECT_LANE`) before any effect or record request. The shared descriptions of the
   other tools still mention proposals; file those over an ordinary connection.
-- During the call the server sends a request on the same connection:
-  `{"method": "host/command", "params": {"command": "okfy/publication-record", "intent": {...}}}`.
-  Store the intent under its `attempt`, then answer with the same id and the result
-  `{"stored": true}`. An error, any other result, no answer in 30 seconds or end of input stops
-  the publication before any ref moves (`E_PUBLICATION_INTENT`).
-- `E_PUBLICATION_LEDGER_UNREADABLE` (`effect: "uncertain"`) from either tool means that it stopped before
-  that request, because uncommitted rows of `meta/memory.jsonl` cannot be read and nothing else was found
+- During `okfy_plan_publish` the server sends requests on the same connection, method `host/command`. First
+  `{"command": "okfy/publication-ready", "ready": {version, plan_id, ref, old, new, request, steps, core}}`: the
+  writer lock is held, everything was checked and the commit exists, but nothing names it. Open a durable
+  attempt now, not earlier, and answer `{"attempt": "<fresh lowercase UUID>"}`. Without this request nothing
+  of the plan was or can be published.
+- Then `{"command": "okfy/publication-record", "intent": {...}}`. Store the intent under its `attempt`, then
+  answer `{"stored": true}`. For either request an error, any other result, no answer in 30 seconds or
+  end of input stops the publication before any ref moves (`E_PUBLICATION_READY`, `E_PUBLICATION_INTENT`).
+  A later answer is ignored.
+- `E_PUBLICATION_LEDGER_UNREADABLE` (`effect: "uncertain"`) from `okfy_plan_begin` or `okfy_plan_publish` means that it stopped
+  before those requests, because uncommitted rows of `meta/memory.jsonl` cannot be read and nothing else was found
   in the way. Call `okfy_publication_ledger` next. Every other unclear state is still `E_MEMORY_UNCERTAIN`;
   see [the exact rule](../../docs/evolutionary-memory.md#unreadable-pending-ledger).
-- A second such request carries the outcome. Refusing it does not undo anything: the tool result
+- A second record request carries the outcome. Refusing it does not undo anything: the tool result
   says `recorded: false`, and its `intent` is the one to store.
 - Server request ids start at 0 and are independent of the client's ids.
 - `okfy_publication_recover(intent)` returns `okfy.publication.recover(bundle, intent)` as it is,
-  without the original request and without a record request. It is listed on this connection only.
+  without a record request; `okfy_publication_status(intent)` returns `okfy.publication.status` and changes
+  nothing. Both are listed on this connection only. Intents of version 1 are refused; settle them before upgrading.
 - `okfy_publication_ledger()` says whether the uncommitted end of `meta/memory.jsonl` is only
   complete pending proposal rows. It takes no arguments, changes nothing, returns lengths and
   SHA256 without content, and is listed on this connection only. The answer is
@@ -270,7 +284,7 @@ and never committed in place. An unusable value, or `--http`, refuses to start.
 - After cancelling the tool call, or losing the connection, the outcome is **uncertain**: the
   publication may have happened, and neither a result nor the second request is promised. Call
   `okfy_publication_recover` with the stored intent (over a new connection if need be), and again
-  while it answers `uncertain`; do not send the change again before it is settled. If no intent
+  while it answers `uncertain`; do not stage the change again before it is settled. If no intent
   request was confirmed, no ref moved.
 
 ## Transports: stdio, or HTTP behind a token

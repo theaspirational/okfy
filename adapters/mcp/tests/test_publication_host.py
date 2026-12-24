@@ -1,17 +1,23 @@
 """The private publication host, against the real `serve` process over raw stdio lines.
 
+    PYTHONPATH=core/src:adapters/mcp/src python3 -m unittest adapters/mcp/tests/test_publication_host.py
+
 No SDK client: the test plays the host, so it decides what every answer looks like and when it
-comes. Synthetic bundle only."""
+comes. Fictional bundle only. What a plan does is `test_plan.py`'s subject; here it is the wire."""
+import contextlib
 import json
 import os
 import queue
+import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import unittest
 import uuid
-
-import pytest
+from pathlib import Path
+from unittest import mock
 
 from okfy import evolution, frontmatter
 from okfy.gitenv import run_git
@@ -19,6 +25,11 @@ from okfy.init import init_bundle
 
 ACTOR = "fixture/1"
 STORED = {"result": {"stored": True}}
+DENIED = {"error": {"code": -32000, "message": "denied"}}
+PLAN_TOOLS = {"okfy_plan_begin", "okfy_plan_publish", "okfy_plan_discard", "okfy_publication_status",
+              "okfy_publication_recover", "okfy_publication_ledger", "okfy_publication_salvage",
+              "okfy_publication_reconcile"}
+STAGED = {"okfy_write", "okfy_reorganize", "okfy_show", "okfy_links"}
 # `main` with a short time limit; everything else as installed.
 SHORT = ("import sys; from okfy_mcp import publication_host as h; h.RECORD_SECONDS = 1; "
          "from okfy_mcp.__main__ import main; sys.exit(main())")
@@ -36,25 +47,13 @@ def sha(root, cid):
     return evolution.digest((root / f"{cid}.md").read_bytes())
 
 
-@pytest.fixture
-def root(tmp_path, monkeypatch):
-    for role in ("AUTHOR", "COMMITTER"):
-        monkeypatch.setenv(f"GIT_{role}_NAME", "Fixture")
-        monkeypatch.setenv(f"GIT_{role}_EMAIL", "fixture@example.invalid")
-    (tmp_path / "empty").mkdir()
-    (tmp_path / "scratch").mkdir()
-    root = init_bundle(tmp_path / "memory", tmp_path / "empty")
-    purpose = root / "meta/purpose.md"
-    meta, body = frontmatter.parse(purpose.read_text())
-    meta["direct"] = {"prefixes": ["notes/"], "proposal_only": ["dna"]}
-    purpose.write_text(frontmatter.serialize(meta, body))
-    (root / "notes").mkdir()
-    for cid, text in (("dna", "Operator provisioned."), ("notes/a", "One."), ("notes/b", "Two.")):
-        (root / f"{cid}.md").write_text(
-            frontmatter.serialize(evolution.minimal_metadata(cid, text), text))
-    git(root, "add", "-A")
-    git(root, "commit", "-qm", "operator provisioning")
-    return root
+def fresh():
+    return str(uuid.uuid4())
+
+
+def files(root):
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*")
+            if p.is_file() and p.relative_to(root).parts[0] not in (".git", ".okfy-cache")}
 
 
 class Client:
@@ -68,7 +67,8 @@ class Client:
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL)
         self.inbox, self.ids, self.answers, self.asked = queue.Queue(), 100, {}, []
-        threading.Thread(target=self._read, daemon=True).start()
+        self._reader = threading.Thread(target=self._read, daemon=True)
+        self._reader.start()
         self.wait(self.send("initialize", protocolVersion="2025-06-18", capabilities={},
                             clientInfo={"name": "fixture", "version": "1"}))
         self.line({"method": "notifications/initialized"})
@@ -79,6 +79,10 @@ class Client:
     def __exit__(self, *exc):
         self.proc.kill()
         self.proc.wait()
+        self._reader.join(timeout=10)
+        self.proc.stdout.close()
+        with contextlib.suppress(BrokenPipeError):
+            self.proc.stdin.close()
 
     def _read(self):
         for line in self.proc.stdout:
@@ -128,225 +132,394 @@ class Client:
     def call(self, name, **arguments):
         return self.result(self.start(name, **arguments))
 
+    def close(self):
+        """End of input, as when the host ends."""
+        self.proc.stdin.close()
+        self.proc.wait(timeout=15)
 
-def write(root, cid="notes/a", **extra):
-    return {"concept_id": cid, "expect_sha256": sha(root, cid), "actor": ACTOR, "content": "Changed.",
-            "evidence": {"kind": "agent-inference"}, **extra}
+    def begin(self, plan_id=None, **more):
+        """An open plan with its id kept, for `step` and `publish`."""
+        self.plan, self.steps = plan_id or fresh(), []
+        out = self.call("okfy_plan_begin", plan_id=self.plan, actor=ACTOR, **more)
+        assert out["effect"] == "open", out
+        return out
 
+    def step(self, tool, **arguments):
+        arguments = {"actor": ACTOR, "operation_id": fresh(), "plan_id": self.plan, **arguments}
+        out = self.call(tool, **arguments)
+        if "error" not in out:
+            self.steps.append(arguments["operation_id"])
+        return out
 
-def fresh():
-    return str(uuid.uuid4())
+    def publish(self):
+        return self.start("okfy_plan_publish", plan_id=self.plan, steps=self.steps)
 
+    def answer(self, command, reply):
+        """Answers the server's next request, which must be `command`; returns what it carried."""
+        asked = self.request()
+        assert asked["method"] == "host/command" and asked["params"]["command"] == command, asked
+        self.line({"id": asked["id"], **reply})
+        (value,) = (v for k, v in asked["params"].items() if k != "command")
+        return value
 
-def test_default_connection_has_no_host_surface(root):
-    with Client(root, private=False) as c:
-        tools = c.tools()
-        assert "okfy_publication_recover" not in tools
-        assert all("attempt" not in t["inputSchema"]["properties"] for t in tools.values())
-        assert c.wait(c.start("okfy_publication_recover", intent={}))["result"]["isError"]
-        out = c.call("okfy_write", **write(root))
-        assert out["effect"] == "committed" and "outcome" not in out and not c.asked
-        assert "refs/okfy/epoch" not in refs(root)
-
-
-def test_private_connection_advertises(root):
-    with Client(root) as c:
-        tools = c.tools()
-        assert "okfy_propose" not in tools
-        for name, tool in tools.items():
-            hosted = name in ("okfy_write", "okfy_reorganize")
-            assert ("attempt" in tool["inputSchema"]["properties"]) == hosted
-            assert "attempt" not in tool["inputSchema"].get("required", [])
-        assert tools["okfy_publication_recover"]["inputSchema"]["required"] == ["intent"]
-        with Client(root, private=False) as plain:
-            ordinary = plain.tools()
-            assert set(ordinary) - set(tools) == {"okfy_propose"}
-            for name, tool in ordinary.items():
-                if name == "okfy_propose":
-                    continue
-                assert tools[name]["description"] == tool["description"]
+    def ready(self):
+        """Opens an attempt, as a host does; returns (attempt, announcement)."""
+        attempt = fresh()
+        return attempt, self.answer("okfy/publication-ready", {"result": {"attempt": attempt}})
 
 
-def test_publishes_after_the_answer_and_stays_responsive(root):
-    with Client(root) as c:
-        before, attempt, operation = refs(root), fresh(), fresh()
-        call = c.start("okfy_write", **write(root, attempt=attempt, operation_id=operation))
-        asked = c.request()
-        assert asked["method"] == "host/command" and set(asked["params"]) == {"command", "intent"}
-        assert asked["params"]["command"] == "okfy/publication-record"
-        intent = asked["params"]["intent"]
-        assert (intent["attempt"], intent["operation_id"], intent["phase"]) == (
-            attempt, operation, "intent")
-        # Held: the lock is taken, nothing is published, and the connection still answers,
-        # even with a second write waiting for that lock.
-        second = c.start("okfy_write", **write(root, "notes/b", attempt=fresh()))
-        assert "result" in c.wait(c.send("ping"))
-        assert c.call("okfy_show", concept_id="notes/a")["sha256"] == sha(root, "notes/a")
-        busy = c.call("okfy_publication_recover", intent=intent)
-        assert busy["effect"] == "uncertain"
-        assert refs(root) == before and not c.answers
-        c.line({"id": asked["id"], **STORED})
-        settled = c.request()
-        assert settled["params"]["intent"] == {**intent, "phase": "settled", "outcome": "published"}
-        c.line({"id": settled["id"], **STORED})
-        out = c.result(call)
-        assert (out["effect"], out["outcome"], out["recorded"]) == ("committed", "published", True)
-        assert out["commit"] == intent["new"] == git(root, "rev-parse", f"{out['commit']}").strip()
-        for _ in range(2):
-            c.line({"id": c.request()["id"], **STORED})
-        assert c.result(second)["outcome"] == "published"
+class Host(unittest.TestCase):
+    def setUp(self):
+        made = tempfile.TemporaryDirectory(prefix="okfy-host-test-")
+        self.addCleanup(made.cleanup)
+        self.base = Path(made.name).resolve()
+        env = {"HOME": str(self.base), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        for role in ("AUTHOR", "COMMITTER"):
+            env[f"GIT_{role}_NAME"], env[f"GIT_{role}_EMAIL"] = "Fixture", "fixture@example.invalid"
+        patch = mock.patch.dict(os.environ, env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        (self.base / "empty").mkdir()
+        self.scratch = self.base / "scratch"
+        self.scratch.mkdir(mode=0o700)
+        self.root = root = init_bundle(self.base / "memory", self.base / "empty")
+        purpose = root / "meta/purpose.md"
+        meta, body = frontmatter.parse(purpose.read_text())
+        meta["direct"] = {"prefixes": ["notes/", "core/"], "proposal_only": ["dna"]}
+        purpose.write_text(frontmatter.serialize(meta, body))
+        for cid, text in (("dna", "Operator provisioned."), ("notes/a", "One."), ("notes/b", "See [a](a.md)."),
+                          ("core/c", "Core.")):
+            (root / f"{cid}.md").parent.mkdir(exist_ok=True)
+            (root / f"{cid}.md").write_text(frontmatter.serialize(evolution.minimal_metadata(cid, text), text))
+        git(root, "branch", "-M", "main")
+        git(root, "add", "-A")
+        git(root, "commit", "-qm", "operator provisioning")
 
+    def staged(self, client, cid="notes/a", text="Changed."):
+        """One staged step in a new plan."""
+        client.begin()
+        out = client.step("okfy_write", concept_id=cid, expect_sha256=sha(self.root, cid), content=text)
+        self.assertEqual(out["effect"], "staged", out)
+        return out
 
-@pytest.mark.parametrize("answer", [
-    {"error": {"code": -32000, "message": "denied"}}, {"result": {"stored": False}},
-    {"result": {"stored": 1}}, {"result": {"stored": "true"}}, {"result": {}},
-    {"result": {"stored": True, "more": 1}}])
-def test_any_other_answer_stops_before_the_refs(root, answer):
-    with Client(root) as c:
-        before, page = refs(root), sha(root, "notes/a")
-        call = c.start("okfy_write", **write(root, attempt=fresh()))
-        asked = c.request()
-        c.line({"id": asked["id"], **answer})
-        out = c.result(call)
-        assert (out["error"], out["effect"]) == ("E_PUBLICATION_INTENT", "refused")
-        assert refs(root) == before and sha(root, "notes/a") == page and not c.asked
-        # The stored intent of a denied attempt can be fenced, and then never publishes.
-        fenced = c.call("okfy_publication_recover", intent=asked["params"]["intent"])
-        assert fenced["outcome"] == "not-published" and fenced["intent"]["phase"] == "fenced"
-
-
-@pytest.mark.parametrize("answer", [None, {"id": 987654, **STORED}, {"id": 0, "result": [True]}])
-def test_no_matching_answer_times_out(root, answer):
-    with Client(root, short=True) as c:
-        before = refs(root)
-        call = c.start("okfy_write", **write(root, attempt=fresh()))
-        c.request()
-        if answer:
-            c.line(answer)
-        assert c.result(call)["error"] == "E_PUBLICATION_INTENT"
-        assert refs(root) == before
-        assert "result" in c.wait(c.send("ping"))
-
-
-def test_end_of_input_stops_before_the_refs(root):
-    with Client(root) as c:
-        before = refs(root)
-        c.start("okfy_write", **write(root, attempt=fresh()))
-        c.request()
-        c.proc.stdin.close()
-        assert c.proc.wait(timeout=15) is not None      # well before RECORD_SECONDS
-        assert refs(root) == before
-
-
-def test_no_attempt_no_direct_change(root):
-    with Client(root) as c:
-        before, page = refs(root), sha(root, "notes/a")
-        for extra in ({}, {"attempt": ""}, {"attempt": fresh().upper()}, {"attempt": "x"}):
-            assert c.call("okfy_write", **write(root, **extra))["effect"] == "refused"
-            assert c.call("okfy_reorganize", action="delete", source="notes/a", actor=ACTOR,
-                          bases={"notes/a": page}, operation_id=fresh(), **extra)["effect"] == "refused"
-        assert refs(root) == before and sha(root, "notes/a") == page and not c.asked
-
-
-def files(root):
-    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*")
-            if p.is_file() and p.relative_to(root).parts[0] not in (".git", ".okfy-cache")}
-
-
-def test_private_connection_never_files_a_proposal(root):
-    text = (root / "dna.md").read_text() + "More."
-    with Client(root) as c:
-        before, attempt = (refs(root), files(root)), fresh()
-        # With a valid attempt and no operation_id this once filed `dna`, then `dna-2`.
-        for extra in ({"attempt": attempt}, {"attempt": attempt}, {}, {"attempt": "x"},
-                      {"attempt": fresh(), "operation_id": fresh()}):
-            out = c.call("okfy_write", **write(root, "dna", content=text, **extra))
-            assert out["effect"] == "refused" and "proposal" not in out
-            assert (out["error"] == "E_DIRECT_LANE") == (extra.get("attempt") not in (None, "x"))
-        for cid in ("proposals/x", "elsewhere/x"):
-            out = c.call("okfy_write", concept_id=cid, expect_sha256="absent", actor=ACTOR,
-                         content="New.", attempt=fresh())
-            assert out["effect"] == "refused"
-        assert c.wait(c.start("okfy_propose", target_id="dna", action="flag", note="n", actor=ACTOR,
-                              flag_type="other"))["result"]["isError"]
-        assert (refs(root), files(root)) == before and not c.asked
-    with Client(root, private=False) as c:
-        assert c.call("okfy_write", **write(root, "dna", content=text))["channel"] == "proposal"
-        assert c.call("okfy_propose", target_id="dna", action="flag", note="n", actor=ACTOR,
-                      flag_type="other")["effect"] == "filed"
-
-
-@pytest.mark.parametrize("stop", ["cancel", "eof"])
-def test_a_lost_call_after_the_intent_is_settled_by_recover(root, stop):
-    with Client(root) as c:
-        before = refs(root)
-        call = c.start("okfy_write", **write(root, attempt=fresh()))
-        asked = c.request()
-        c.line({"id": asked["id"], **STORED})
-        c.request()                     # refs have moved; this outcome is never answered
-        if stop == "eof":
-            c.proc.stdin.close()
-            c.proc.wait(timeout=15)
-        else:
-            c.line({"method": "notifications/cancelled", "params": {"requestId": call}})
-            assert c.wait(call)["error"]["message"] == "Request cancelled"
-            assert "result" in c.wait(c.send("ping"))
-    moved = refs(root)
-    assert moved != before
-    with Client(root) as c:
-        for _ in range(2):
-            out = c.call("okfy_publication_recover", intent=asked["params"]["intent"])
-            assert (out["outcome"], out["settlement"]) == ("published", "settled")
-        assert refs(root) == moved and not c.asked
-
-
-def test_cancelled_before_the_answer_never_publishes(root):
-    with Client(root) as c:
-        before = refs(root)
-        first = c.start("okfy_write", **write(root, attempt=fresh()))
-        asked = c.request()
-        # Waits for the lock and is then refused: a cancelled call that ends without a record.
-        second = c.start("okfy_write", **write(root, "notes/b", attempt=fresh(),
-                                               expect_sha256="0" * 64))
-        assert "result" in c.wait(c.send("ping"))
-        for call in (second, first):
-            c.line({"method": "notifications/cancelled", "params": {"requestId": call}})
-            assert c.wait(call)["error"]["message"] == "Request cancelled"
-        c.line({"id": asked["id"], **STORED})       # too late
-        out = c.call("okfy_publication_recover", intent=asked["params"]["intent"])
-        for _ in range(50):             # the cancelled calls may still hold the lock
+    def recovered(self, client, intent):
+        """`recover`, as long as a cancelled call may still hold the lock."""
+        for _ in range(50):
+            out = client.call("okfy_publication_recover", intent=intent)
             if out["effect"] != "uncertain":
                 break
             time.sleep(0.1)
-            out = c.call("okfy_publication_recover", intent=asked["params"]["intent"])
-        assert out["outcome"] == "not-published" and out["intent"]["phase"] == "fenced"
-        assert git(root, "rev-parse", "HEAD").strip() in before and not c.asked
-        third = c.start("okfy_write", **write(root, "notes/b", attempt=fresh()))
-        for _ in range(2):
-            c.line({"id": c.request()["id"], **STORED})
-        assert c.result(third)["outcome"] == "published"
+        return out
 
 
-def test_reorganize_and_a_denied_outcome(root):
-    with Client(root) as c:
-        call = c.start("okfy_reorganize", action="move", source="notes/a", destination="notes/c",
-                       bases={"notes/a": sha(root, "notes/a"), "notes/c": "absent"}, actor=ACTOR,
-                       operation_id=fresh(), attempt=fresh())
-        asked = c.request()
-        c.line({"id": asked["id"], **STORED})
-        c.line({"id": c.request()["id"], "error": {"code": -32000, "message": "denied"}})
-        out = c.result(call)
-        assert (out["outcome"], out["recorded"]) == ("published", False)
-        assert (root / "notes/c.md").exists() and not (root / "notes/a.md").exists()
-        again = c.call("okfy_publication_recover", intent=asked["params"]["intent"])
-        assert (again["outcome"], again["settlement"]) == ("published", "settled")
-        assert "recorded" not in again and not c.asked
+class Surface(Host):
+    def test_ordinary_connection_is_unchanged(self):
+        with Client(self.root, private=False) as c:
+            tools = c.tools()
+            self.assertFalse(PLAN_TOOLS & set(tools))
+            for tool in tools.values():
+                self.assertFalse({"plan_id", "attempt"} & set(tool["inputSchema"]["properties"]))
+            self.assertTrue(c.wait(c.start("okfy_plan_begin", plan_id=fresh(), actor=ACTOR))["result"]["isError"])
+            out = c.call("okfy_write", concept_id="notes/a", expect_sha256=sha(self.root, "notes/a"), actor=ACTOR,
+                         content="Changed.")
+            self.assertEqual((out["effect"], out["persisted"], c.asked), ("committed", True, []))
+            self.assertEqual(git(self.root, "rev-parse", "HEAD").strip(), out["commit"])
+            self.assertNotIn("refs/okfy/epoch", refs(self.root))
+            filed = c.call("okfy_write", concept_id="dna", expect_sha256=sha(self.root, "dna"), actor=ACTOR,
+                           content=(self.root / "dna.md").read_text() + "More.")
+            self.assertEqual(filed["channel"], "proposal")
+
+    def test_private_connection_advertises(self):
+        with Client(self.root) as c, Client(self.root, private=False) as plain:
+            tools, ordinary = c.tools(), plain.tools()
+            self.assertEqual(set(tools) - set(ordinary), PLAN_TOOLS)
+            self.assertEqual(set(ordinary) - set(tools), {"okfy_propose"})
+            for name in set(ordinary) & set(tools):
+                self.assertEqual(tools[name]["description"], ordinary[name]["description"])
+                mine, theirs = (t[name]["inputSchema"] for t in (tools, ordinary))
+                self.assertEqual("plan_id" in mine["properties"], name in STAGED)
+                mine["properties"].pop("plan_id", None)
+                self.assertEqual((mine["properties"], mine.get("required")), (theirs["properties"], theirs.get("required")))
+            self.assertEqual(tools["okfy_plan_publish"]["inputSchema"]["required"], ["plan_id", "steps"])
+
+    def test_nothing_is_written_or_filed_without_a_plan(self):
+        page, before = sha(self.root, "notes/a"), (refs(self.root), files(self.root))
+        with Client(self.root) as c:
+            other = fresh()
+            for extra in ({}, {"plan_id": None}, {"plan_id": other}, {"attempt": fresh()}):
+                for out in (c.call("okfy_write", concept_id="notes/a", expect_sha256=page, actor=ACTOR,
+                                   content="Changed.", operation_id=fresh(), **extra),
+                            c.call("okfy_reorganize", action="delete", source="notes/a", actor=ACTOR,
+                                   bases={"notes/a": page}, operation_id=fresh(), **extra)):
+                    self.assertEqual(out["effect"], "refused", out)
+            self.assertIn("error", c.call("okfy_show", concept_id="notes/a", plan_id=other))
+            c.begin()
+            for cid in ("dna", "proposals/x", "elsewhere/x"):
+                base = sha(self.root, cid) if cid == "dna" else "absent"
+                out = c.step("okfy_write", concept_id=cid, expect_sha256=base, content="New.")
+                self.assertEqual((out["effect"], "proposal" in out), ("refused", False), out)
+            self.assertEqual(c.call("okfy_plan_begin", plan_id=other, actor=ACTOR)["effect"], "refused")
+            self.assertEqual(c.call("okfy_plan_discard", plan_id=other)["effect"], "refused")
+            self.assertEqual(c.call("okfy_plan_discard", plan_id=c.plan), {"effect": "discarded", "plan_id": c.plan})
+            self.assertEqual(c.call("okfy_plan_discard", plan_id=c.plan)["effect"], "refused")
+            self.assertEqual(c.asked, [])
+        self.assertEqual((refs(self.root), files(self.root)), before)
+
+    def test_unusable_setting_does_not_start(self):
+        shared = self.base / "shared"
+        shared.mkdir()
+        shared.chmod(0o755)
+        for value, args in (("", []), ("relative", []), (str(self.root), []), (str(self.root / "none"), []),
+                            (str(shared), []), (str(self.scratch), ["--http"])):
+            with self.subTest(value=value, args=args):
+                done = subprocess.run([sys.executable, "-m", "okfy_mcp", "serve", str(self.root), *args],
+                                      env={**os.environ, "OKFY_PUBLICATION_SCRATCH": value},
+                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+                self.assertEqual(done.returncode, 2)
+                self.assertIn("OKFY_PUBLICATION_SCRATCH", done.stderr)
 
 
-def test_unusable_setting_does_not_start(root):
-    for value, args in (("", []), ("relative", []), (str(root), []), (str(root / "none"), []),
-                        (str(root.parent / "scratch"), ["--http"])):
-        done = subprocess.run([sys.executable, "-m", "okfy_mcp", "serve", str(root), *args],
-                              env={**os.environ, "OKFY_PUBLICATION_SCRATCH": value},
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
-        assert done.returncode == 2 and "OKFY_PUBLICATION_SCRATCH" in done.stderr
+class Publishing(Host):
+    def test_three_steps_over_the_wire(self):
+        with Client(self.root) as c:
+            old, before = git(self.root, "rev-parse", "HEAD").strip(), files(self.root)
+            opened = c.begin()
+            self.assertEqual((opened["old"], opened["ref"], opened["version"]), (old, "refs/heads/main", 1))
+            text = (self.root / "core/c.md").read_text()
+            self.assertEqual(opened["core"], [{"path": "core/c.md", "sha256": sha(self.root, "core/c"), "content": text}])
+            wrote = c.step("okfy_write", concept_id="core/c", expect_sha256=sha(self.root, "core/c"),
+                           content="Core. See [a](/notes/a.md).", evidence={"kind": "agent-inference"})
+            self.assertEqual((wrote["effect"], wrote["persisted"], wrote["channel"], wrote["step"]),
+                             ("staged", False, "plan", 1))
+            self.assertNotIn("commit", wrote)
+            # The bases of the move are read from the staged view; the live one is still the old.
+            links = c.call("okfy_links", concept_id="notes/a", plan_id=c.plan)
+            self.assertEqual(sorted(links["backlinks"]), ["core/c", "notes/b"])
+            self.assertEqual(c.call("okfy_links", concept_id="notes/a")["backlinks"], ["notes/b"])
+            bases = {cid: c.call("okfy_show", concept_id=cid, plan_id=c.plan)["sha256"]
+                     for cid in ("notes/a", *links["backlinks"])}
+            self.assertEqual(bases["core/c"], wrote["sha256"])
+            self.assertEqual(c.call("okfy_show", concept_id="core/c")["sha256"], sha(self.root, "core/c"))
+            moved = c.step("okfy_reorganize", action="move", source="notes/a", destination="notes/z",
+                           bases={**bases, "notes/z": "absent"})
+            self.assertEqual((moved["effect"], moved["step"]), ("staged", 2), moved)
+            c.step("okfy_write", concept_id="notes/z", expect_sha256=moved["versions"]["notes/z"], content="Last.")
+            said = json.dumps([opened, wrote, links, moved])
+            self.assertNotIn(str(self.scratch), said)
+            self.assertNotIn("okfy-plan-", said)
+            self.assertEqual((files(self.root), git(self.root, "rev-parse", "HEAD").strip()), (before, old))
+
+            call = c.publish()
+            attempt, ready = c.ready()
+            self.assertEqual((ready["plan_id"], ready["old"], ready["steps"]), (c.plan, old, c.steps))
+            self.assertEqual(ready["core"], {"core/c.md": moved["core"][0]["sha256"]})
+            intent = c.answer("okfy/publication-record", STORED)
+            self.assertEqual((intent["attempt"], intent["operation_id"], intent["phase"], intent["new"], intent["request"]),
+                             (attempt, c.plan, "intent", ready["new"], ready["request"]))
+            settled = c.answer("okfy/publication-record", STORED)
+            self.assertEqual(settled, {**intent, "phase": "settled", "outcome": "published"})
+            out = c.result(call)
+            self.assertEqual((out["effect"], out["outcome"], out["recorded"], out["steps"], out["commit"]),
+                             ("committed", "published", True, 3, ready["new"]))
+            self.assertEqual({page["path"]: sha(self.root, page["path"][:-3]) for page in moved["core"]}, ready["core"])
+            self.assertEqual(git(self.root, "rev-list", "--count", f"{old}..HEAD").strip(), "1")
+            self.assertEqual(c.call("okfy_publication_status", intent=intent)["settlement"], "settled")
+            self.assertEqual(list(self.scratch.iterdir()), [])
+            # The plan is closed, and the next one works on the same connection.
+            self.assertEqual(c.call("okfy_plan_publish", plan_id=c.plan, steps=c.steps)["effect"], "refused")
+            self.staged(c, "notes/z", "Next.")
+            call = c.publish()
+            c.ready()
+            for _ in range(2):
+                c.answer("okfy/publication-record", STORED)
+            self.assertEqual(c.result(call)["outcome"], "published")
+
+    def test_responsive_and_locked_while_the_host_is_asked(self):
+        with Client(self.root) as c:
+            self.staged(c)
+            before, call = refs(self.root), c.publish()
+            asked = c.request()
+            self.assertEqual(asked["params"]["command"], "okfy/publication-ready")
+            # The writer lock is held already, and still when the intent is stored.
+            writer = subprocess.Popen([sys.executable, "-c", (
+                "import sys; from okfy import proposals; from okfy.bundle import Bundle; "
+                "proposals.write_direct(Bundle(sys.argv[1]), 'notes/w', actor='x/1', expect_sha256='absent', text='W.')"),
+                str(self.root)])
+            self.addCleanup(writer.wait)
+            self.addCleanup(writer.kill)
+            self.assertIn("result", c.wait(c.send("ping")))
+            self.assertEqual(c.call("okfy_show", concept_id="notes/a")["sha256"], sha(self.root, "notes/a"))
+            busy = c.call("okfy_write", plan_id=c.plan, concept_id="notes/b", expect_sha256="absent", actor=ACTOR,
+                          operation_id=fresh(), content="Late.")
+            self.assertEqual((busy["effect"], "at work" in busy["message"]), ("refused", True))
+            c.line({"id": asked["id"], "result": {"attempt": fresh()}})
+            asked = c.request()
+            self.assertEqual(c.call("okfy_publication_recover", intent=asked["params"]["intent"])["effect"], "uncertain")
+            self.assertEqual((refs(self.root), writer.poll()), (before, None))
+            c.line({"id": asked["id"], **STORED})
+            c.answer("okfy/publication-record", STORED)
+            self.assertEqual(c.result(call)["outcome"], "published")
+            self.assertEqual(writer.wait(timeout=20), 0)
+
+    def test_all_no_op_asks_nobody(self):
+        with Client(self.root) as c:
+            before = refs(self.root)
+            c.begin()
+            out = c.step("okfy_write", concept_id="notes/a", expect_sha256=sha(self.root, "notes/a"),
+                         content=(self.root / "notes/a.md").read_text())
+            self.assertEqual((out["effect"], out["persisted"], out["step"]), ("no-op", False, 1), out)
+            out = c.result(c.publish())
+            self.assertEqual((out["effect"], out["steps"], out["persisted"], c.asked), ("no-op", 1, False, []))
+            self.assertEqual((refs(self.root), list(self.scratch.iterdir())), (before, []))
+
+    def test_a_denied_outcome_changes_nothing(self):
+        with Client(self.root) as c:
+            self.staged(c)
+            call = c.publish()
+            c.ready()
+            intent = c.answer("okfy/publication-record", STORED)
+            c.answer("okfy/publication-record", DENIED)
+            out = c.result(call)
+            self.assertEqual((out["outcome"], out["recorded"]), ("published", False))
+            out = c.call("okfy_publication_recover", intent=intent)
+            self.assertEqual((out["outcome"], out["settlement"], c.asked), ("published", "settled", []))
+
+
+class Unanswered(Host):
+    """The host denies, answers something else, is late, or is gone, at both points where it is asked."""
+
+    def test_any_other_answer_to_ready(self):
+        with Client(self.root) as c:
+            before = refs(self.root), files(self.root)
+            for answer in (DENIED, *({"result": r} for r in ({}, {"attempt": None}, {"attempt": fresh().upper()},
+                                                             {"attempt": fresh(), "more": 1}, {"stored": True}))):
+                with self.subTest(answer=answer):
+                    self.staged(c)
+                    call = c.publish()
+                    c.answer("okfy/publication-ready", answer)
+                    out = c.result(call)
+                    self.assertEqual((out["error"], out["effect"]), ("E_PUBLICATION_READY", "refused"))
+                    self.assertEqual((refs(self.root), files(self.root), c.asked), (*before, []))
+
+    def test_any_other_answer_to_record(self):
+        with Client(self.root) as c:
+            page = sha(self.root, "notes/a")
+            for answer in (DENIED, *({"result": r} for r in ({}, {"stored": False}, {"stored": 1}, {"stored": "true"},
+                                                             {"stored": True, "more": 1}))):
+                with self.subTest(answer=answer):
+                    main = git(self.root, "rev-parse", "HEAD")
+                    self.staged(c)
+                    call = c.publish()
+                    c.ready()
+                    intent = c.answer("okfy/publication-record", answer)
+                    out = c.result(call)
+                    self.assertEqual((out["error"], out["effect"]), ("E_PUBLICATION_INTENT", "refused"))
+                    self.assertEqual((git(self.root, "rev-parse", "HEAD"), sha(self.root, "notes/a")), (main, page))
+                    # It may be stored all the same: it can be fenced, and then never publishes.
+                    fenced = c.call("okfy_publication_recover", intent=intent)
+                    self.assertEqual((fenced["outcome"], fenced["intent"]["phase"]), ("not-published", "fenced"))
+
+    def test_no_answer_in_time_and_one_that_is_late(self):
+        with Client(self.root, short=True) as c:
+            before = refs(self.root)
+            for point in ("ready", "record"):
+                with self.subTest(point):
+                    self.staged(c)
+                    call = c.publish()
+                    if point == "record":
+                        c.ready()
+                    asked = c.request()
+                    c.line({"id": 987654, **STORED})        # no answer to anything
+                    c.line({"id": asked["id"], "result": [True]})       # nor is this one, to the SDK
+                    self.assertEqual(c.result(call)["error"], f"E_PUBLICATION_{'READY' if point == 'ready' else 'INTENT'}")
+                    c.line({"id": asked["id"], "result": {"attempt": fresh()} if point == "ready" else STORED["result"]})
+                    self.assertIn("result", c.wait(c.send("ping")))
+                    self.assertEqual((refs(self.root), c.asked), (before, []))
+            self.assertEqual(list(self.scratch.iterdir()), [])
+
+    def test_lost_host(self):
+        """End of input, or OKFy killed, while a plan is open or the host is asked: all old."""
+        before = refs(self.root), files(self.root)
+        for point in ("staged", "ready", "record"):
+            for how in ("eof", "killed"):
+                with self.subTest(point, how=how):
+                    with Client(self.root) as c:
+                        self.staged(c)
+                        if point != "staged":
+                            c.publish()
+                            if point == "record":
+                                c.ready()
+                            asked = c.request()
+                        if how == "eof":
+                            c.close()       # well before RECORD_SECONDS
+                            self.assertEqual(list(self.scratch.iterdir()), [])
+                        else:
+                            c.proc.send_signal(signal.SIGKILL)
+                            c.proc.wait()
+                            self.assertEqual(len(list(self.scratch.iterdir())), 1)
+                    self.assertEqual((refs(self.root), files(self.root)), before)
+                    with Client(self.root) as c:
+                        c.begin()           # removes the clone the killed one left
+                        self.assertEqual(len(list(self.scratch.iterdir())), 1)
+                        c.call("okfy_plan_discard", plan_id=c.plan)
+                        if point == "record":
+                            intent = asked["params"]["intent"]
+                            self.assertEqual(c.call("okfy_publication_status", intent=intent)["effect"], "uncertain")
+                            self.assertEqual(self.recovered(c, intent)["outcome"], "not-published")
+                            git(self.root, "update-ref", "-d", "refs/okfy/epoch")
+
+    def test_lost_after_the_refs(self):
+        for stop in ("cancel", "eof"):
+            with self.subTest(stop):
+                with Client(self.root) as c:
+                    before = refs(self.root)
+                    self.staged(c, text=f"Changed by {stop}.")
+                    call = c.publish()
+                    c.ready()
+                    intent = c.answer("okfy/publication-record", STORED)
+                    c.request()                 # the refs have moved; this outcome is never answered
+                    if stop == "eof":
+                        c.close()
+                    else:
+                        c.line({"method": "notifications/cancelled", "params": {"requestId": call}})
+                        self.assertEqual(c.wait(call)["error"]["message"], "Request cancelled")
+                        self.assertIn("result", c.wait(c.send("ping")))
+                moved = refs(self.root)
+                self.assertNotEqual(moved, before)
+                with Client(self.root) as c:
+                    for _ in range(2):
+                        out = self.recovered(c, intent)
+                        self.assertEqual((out["outcome"], out["settlement"]), ("published", "settled"))
+                    self.assertEqual((refs(self.root), c.asked), (moved, []))
+
+    def test_cancelled_while_the_host_is_asked(self):
+        """An answer that comes after the cancellation starts nothing."""
+        with Client(self.root) as c:
+            main = git(self.root, "rev-parse", "HEAD")
+            for point in ("ready", "record"):
+                with self.subTest(point):
+                    self.staged(c)
+                    call = c.publish()
+                    if point == "record":
+                        c.ready()
+                    asked = c.request()
+                    c.line({"method": "notifications/cancelled", "params": {"requestId": call}})
+                    self.assertEqual(c.wait(call)["error"]["message"], "Request cancelled")
+                    c.line({"id": asked["id"], **({"result": {"attempt": fresh()}} if point == "ready" else STORED)})
+                    if point == "record":
+                        self.assertEqual(self.recovered(c, asked["params"]["intent"])["outcome"], "not-published")
+                    for _ in range(50):         # until the worker thread has let go of the plan
+                        if c.call("okfy_plan_discard", plan_id=c.plan)["message"].find("at work") < 0:
+                            break
+                        time.sleep(0.1)
+                    self.assertEqual((git(self.root, "rev-parse", "HEAD"), c.asked), (main, []))
+            self.staged(c)
+            call = c.publish()
+            c.ready()
+            for _ in range(2):
+                c.answer("okfy/publication-record", STORED)
+            self.assertEqual(c.result(call)["outcome"], "published")
+
+
+if __name__ == "__main__":
+    unittest.main()

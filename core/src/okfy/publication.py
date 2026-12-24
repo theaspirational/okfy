@@ -1,12 +1,14 @@
-"""Publish one memory operation by Git refs, and say afterwards what became of it.
+"""Publish one memory plan by Git refs, and say afterwards what became of it.
 
 `evolution.Operation` mutates and commits in the live worktree, so a crash can
-leave files changed without a commit. Here the same `Operation.apply` runs, once,
-in a private clone. The live bundle first changes when `main` and an epoch ref
-move together; its files and index then only go forward to that commit.
+leave files changed without a commit. Here a whole plan of such operations has
+been applied by `okfy.plan` in a private clone, and `publish` makes ONE commit of
+it: the plan's ID in the only `Okfy-Operation` trailer, a ledger row for every
+transition of every step. The live bundle first changes when `main` and an epoch
+ref move together; its files and index then only go forward to that commit.
 
-What is reused: planning, `Operation` (preflight, apply, verify), `review_lock`,
-`_atomic_write`; from git: clone, fetch, ref transactions, two-tree read-tree.
+What is reused: `Operation` (before-images, receipts), `review_lock`,
+`_atomic_write`; from git: ref transactions, a private index, two-tree read-tree.
 What is new, and why git or OKFy does not already do it:
 
 * the epoch, one ref (`refs/okfy/epoch`) to one small blob. A ref transaction is
@@ -15,10 +17,10 @@ What is new, and why git or OKFy does not already do it:
   good, which is the only way "not published" becomes a fact. It holds the last
   attempt only, is replaced each time and is not a journal;
 * the prefix rule for `meta/memory.jsonl` and `log.md`, whose uncommitted later
-  appends must survive a refresh (git would call the file dirty and stop);
-* `_receipt_bases`, which reads an operation's operands back from its commit when the caller no
-  longer has the request. git knows changed paths, not which receipt claims them; `Operation.verify`
-  and the intent's `plan` digest then check the answer, so it adds no proof of its own;
+  rows must survive a refresh (git would call the file dirty and stop). Pending
+  proposal rows are never part of the commit: they follow it in the live file;
+* `PlanOperation.verify`, which reads the plan back from its commit alone: the rows in order, as a
+  chain from each page's old bytes to its new ones. A caller that has only the intent needs no more;
 * `_prove_not_landed`, for an attempt whose commit git has pruned. git can say an object is missing
   but not why, so the answer has to come from the refs and the branch's complete history.
 
@@ -33,21 +35,23 @@ import re
 import subprocess
 import stat
 import tempfile
-from pathlib import Path
+from dataclasses import dataclass
 from typing import Protocol
 
-from okfy import memory, proposals as p
+from okfy import frontmatter, memory, proposals as p
 from okfy.actor import utc_now
-from okfy.bundle import PROPOSAL_DIR, Bundle
-from okfy.evolution import (Operation, _rows, blob, digest, fragment_problem, git, head,
+from okfy.bundle import PROPOSAL_DIR
+from okfy.evolution import (REVIEW_SEQ_TRAILER, Operation, ReceiptConflict, _check_retirement, _rows,
+                            active_docs, blob, digest, fragment_problem, git, head, links_to,
                             only_proposals, only_salvaged, pending_rows, refuse, regular_path,
-                            salvage_line, salvage_record)
+                            salvage_line, salvage_record, write_origin_subject)
 from okfy.gitenv import run_git
 from okfy.index import index_path
 from okfy.validate import checked_direct_policy, ledger_prefix_check
 
 EPOCH = "refs/okfy/epoch"
 LOG = "log.md"
+CORE = "core/"
 UUID_RE = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 _OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -62,18 +66,37 @@ _FIXED = ("version", "attempt", "operation_id", "request", "ref", "old", "new", 
 
 
 class Host(Protocol):
-    """What the caller of a published write supplies. One object per attempt.
+    """What the caller of `publish` supplies. Both are called while OKFy holds the review lock.
 
-    `attempt`: a fresh lowercase UUID, which the Host already stored.
-    `scratch`: a private directory on local disk for the clone. Nothing in it is
-    needed for recovery.
-    `record(intent)`: store this JSON object durably under `attempt`, replacing
+    `ready(announcement)`: everything was checked and the commit exists, but nothing names it. Open
+    a durable attempt now and return its fresh lowercase UUID; raising stops the publication.
+    `record(intent)`: store this JSON object durably under its `attempt`, replacing
     the previous one, BEFORE returning. The first call comes before any ref
     moves; raising there stops the publication. A later call carries the outcome."""
-    attempt: str
-    scratch: Path
+
+    def ready(self, announcement: dict) -> str: ...
 
     def record(self, intent: dict) -> None: ...
+
+
+@dataclass(frozen=True)
+class Staged:
+    """What `okfy.plan` hands over: the final state of a plan that ran on the commit `old`."""
+    id: str
+    ref: str
+    old: str
+    policy: object
+    actor: str
+    write_origin: dict | None
+    steps: list[str]            # operation ids, also of steps that changed nothing
+    requests: list[str]         # request digests of the steps that took effect
+    bases: dict[str, str]       # every page touched at any step: sha256 at `old`, or absent
+    pages: dict[str, bytes | None]      # the same pages at the end
+    rows: bytes                 # what the plan adds to `old`'s ledger
+    log: bytes
+    tree: dict[str, tuple[str, str]]    # path -> (mode, object id) at the end, ledger and log left out
+    core_before: dict[str, str]         # path -> sha256 under core/
+    core: dict[str, str]
 
 
 class Held(Exception):
@@ -82,6 +105,54 @@ class Held(Exception):
 
 def _canonical(value):
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()
+
+
+class PlanOperation(Operation):
+    """The one operation a published plan is. Its rows are a chain: the same page may come more than
+    once, each time from the bytes the row before left. Consecutive rows with one request are one
+    step; a step names its exact bases, so the same request cannot take effect twice in a row."""
+
+    def __init__(self, bundle, policy, plan_id, bases, requests=(), *, probe=True):
+        super().__init__(bundle, policy, plan_id, {"bases": bases, "plan": list(requests)}, probe=probe)
+
+    def verify(self, commit):
+        """Everything from the commit itself: marker, rows, page bytes and the exact changed paths."""
+        b = self.bundle
+        parent = git(b, "rev-parse", f"{commit}^").decode().strip()
+        marker = git(b, "show", "-s", "--format=%(trailers:key=Okfy-Operation,valueonly)",
+                     commit).decode().strip()
+        if marker != self.id:
+            refuse("operation marker does not identify a unique receipt")
+        old, new = (blob(b, rev, memory.MEMORY_FILE) or b"" for rev in (parent, commit))
+        if not new.startswith(old):
+            refuse("receipt ledger is not append-only")
+        requests, bases, versions, seen = [], {}, {}, set()
+        for row in _rows(new[len(old):]):
+            receipt, cid = row.get("receipt"), row.get("target")
+            if not isinstance(receipt, dict) or receipt.get("id") != self.id or not isinstance(cid, str) \
+                    or row.get("origin") != "agent-direct" or row["event"] != "accept":
+                refuse("the commit has a ledger row that is not this plan's receipt")
+            if not requests or receipt.get("request") != requests[-1]:
+                requests.append(receipt.get("request"))
+                seen = set()
+            base = row.get("base_sha256") or p.ABSENT
+            if cid in seen or base != (versions[cid] if cid in versions else digest(blob(b, parent, f"{cid}.md"))):
+                refuse("receipt does not follow the page's state before it")
+            seen.add(cid)
+            bases.setdefault(cid, base)
+            versions[cid] = receipt.get("sha256")
+        if digest(_canonical({"bases": bases, "plan": requests})) != self.request:
+            raise ReceiptConflict("E_MEMORY_OPERATION: operation_id already used for a "
+                                  "different request — do not reuse IDs")
+        self.changed = [cid for cid in bases if bases[cid] != versions[cid]]
+        changed = set(os.fsdecode(git(b, "diff", "--no-renames", "--name-only", "-z",
+                                      parent, commit)).rstrip("\0").split("\0"))
+        if (bases != self.expected or not self.changed
+                or changed != {*(f"{cid}.md" for cid in self.changed), LOG, memory.MEMORY_FILE}
+                or any(digest(blob(b, commit, f"{cid}.md")) != sha for cid, sha in versions.items())):
+            refuse("missing or incomplete committed receipt")
+        return {"effect": "committed", "commit": commit, "operation_id": self.id, "steps": len(requests),
+                "versions": versions, "bases": bases, "persisted": True, "channel": "direct"}
 
 
 # --- refs -----------------------------------------------------------------------------------------
@@ -223,7 +294,7 @@ def _observed_position(bundle, op, intent):
 # --- files and index ------------------------------------------------------------------------------
 
 def _paths(op):
-    return [*(f"{cid}.md" for cid in op.expected), LOG, memory.MEMORY_FILE]
+    return [*(f"{cid}.md" for cid in op.changed), LOG, memory.MEMORY_FILE]
 
 
 def _tree_entry(bundle, rev, rel):
@@ -344,6 +415,22 @@ def _forward(bundle, intent, rel):
     return True
 
 
+def _tree_with(bundle, base, entries):
+    """The tree of `base` with these paths replaced: (mode, object id), or None to remove one."""
+    with tempfile.TemporaryDirectory(dir=index_path(bundle).parent) as tmp:
+        def private(*args, **kw):
+            return run_git(bundle.root, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args,
+                           env={"GIT_INDEX_FILE": f"{tmp}/index"},
+                           capture_output=True, check=True, **kw).stdout
+        lines = []
+        for rel, entry in entries.items():
+            mode, oid = entry or ("0", "0" * len(base))
+            lines.append(f"{mode} {oid}\t{rel}\0")
+        private("read-tree", base)
+        private("update-index", "-z", "--index-info", input="".join(lines).encode())
+        return private("write-tree").decode("ascii").strip()
+
+
 def _forward_index(bundle, lock, op, intent):
     """git's own two-tree merge moves an entry only if it still equals the first tree, under
     index.lock, and keeps everything else staged. Both trees are `old`, the second with just the
@@ -352,18 +439,7 @@ def _forward_index(bundle, lock, op, intent):
     due = [rel for rel in _paths(op) if _index_state(bundle, intent, rel, main) == "old"]
     if not due:
         return True
-    with tempfile.TemporaryDirectory(dir=index_path(bundle).parent) as tmp:
-        def private(*args, **kw):
-            return run_git(bundle.root, "-c", "core.hooksPath=/dev/null", *args,
-                           env={"GIT_INDEX_FILE": f"{tmp}/index"},
-                           capture_output=True, check=True, **kw).stdout
-        lines = []
-        for rel in due:
-            mode, oid = _tree_entry(bundle, main, rel) or ("0", "0" * len(main))
-            lines.append(f"{mode} {oid}\t{rel}\0")
-        private("read-tree", intent["old"])
-        private("update-index", "-z", "--index-info", input="".join(lines).encode())
-        tree = private("write-tree").decode("ascii").strip()
+    tree = _tree_with(bundle, intent["old"], {rel: _tree_entry(bundle, main, rel) for rel in due})
     return _mutating_git(bundle, lock, "read-tree", "-i", "-m", intent["old"], tree).returncode == 0
 
 
@@ -379,8 +455,16 @@ def _settle(bundle, lock, op, intent):
 
 # --- outcomes -------------------------------------------------------------------------------------
 
+def _git_locks(bundle, intent):
+    """git's own lock files that exist now. One left by a killed git is the owner's to remove."""
+    names = ("index.lock", "HEAD.lock", "packed-refs.lock", f"{intent['ref']}.lock", f"{EPOCH}.lock")
+    found = [name for name in names if os.path.lexists(bundle.root / ".git" / name)]
+    return {"locks": found} if found else {}
+
+
 def _held(op, intent, reason):
-    return {"error": "E_MEMORY_UNCERTAIN", "effect": "uncertain", "operation_id": op.id,
+    return {**_git_locks(op.bundle, intent),
+            "error": "E_MEMORY_UNCERTAIN", "effect": "uncertain", "operation_id": op.id,
             "message": reason, "outcome": "unknown", "intent": intent,
             "way_out": op.result.get("way_out") or
                        "keep the intent; ask for the status again, then recover. Do not write the "
@@ -398,13 +482,14 @@ def _outcome(bundle, op, intent, position):
     if position == "published":
         settled = _settlement(bundle, op, intent)
         return {**op.verify(intent["new"]), "outcome": "published", **settled,
+                **(_git_locks(bundle, intent) if settled["settlement"] == "pending" else {}),
                 "intent": {**intent, "phase": settled["settlement"], "outcome": "published"}}
     if position == "not-published":
         return {"error": "E_PUBLICATION_NOT_PUBLISHED", "effect": "refused", "operation_id": op.id,
                 "message": "this attempt did not publish and no longer can; live files were not touched",
                 "outcome": "not-published", "receipts": op.receipts(head(bundle)),
                 "intent": {**intent, "phase": "fenced", "outcome": "not-published"},
-                "way_out": "if receipts is empty, the same request may be tried again with a new attempt"}
+                "way_out": "if receipts is empty, the plan may be staged again and published with a new attempt"}
     return _held(op, intent, "the refs have not moved, but nothing yet stops the attempt from "
                              "moving them: recover() settles that")
 
@@ -442,72 +527,11 @@ def _record(host, out):
 
 # --- publish --------------------------------------------------------------------------------------
 
-def _apply_isolated(op, scratch, ref, action, actor, changes, note, observed):
-    """The one `Operation.apply`, in a clone with its own objects; returns its result. On a
-    commit the objects are fetched into the live repository, where no ref names them yet."""
-    b = op.bundle
-    identity = []
-    for item in run_git(b.root, "config", "--local", "-z", "--get-regexp",
-                        r"^(user|author|committer|commit|gpg)\.", capture_output=True).stdout.split(b"\0"):
-        key, _, value = item.decode().partition("\n")
-        if key:
-            identity += ["-c", f"{key}={value}"]
-    with tempfile.TemporaryDirectory(prefix="okfy-publish-", dir=scratch) as tmp:
-        root = Path(tmp).resolve() / "bundle"
-        git(b, "clone", "-q", "--no-local", "--no-hardlinks", "--no-tags", "--single-branch",
-            "--branch", ref.removeprefix("refs/heads/"), "-c", "core.hooksPath=/dev/null",
-            *identity, "--", str(b.root), str(root))
-        clone = Bundle(root)
-        if head(clone) != op.parent:
-            refuse("the branch moved while the clone was made")
-        # Pending proposal rows and salvage records ride along with a direct commit (as in place).
-        # The clone's Operation checks that they are only that.
-        for rel in (memory.MEMORY_FILE, LOG):
-            pending = op.before[b.root / rel]
-            if pending is not None:
-                (root / rel).write_bytes(pending)
-        isolated = Operation(clone, op.policy, op.id, op.document)
-        if isolated.result:
-            return isolated.result
-        result = isolated.apply(action, actor, changes, note, observed)
-        if result.get("effect") == "committed":
-            git(b, "fetch", "-q", "--no-tags", "--no-write-fetch-head", "--no-auto-gc",
-                "--no-recurse-submodules", "--", str(root), ref)
-        return result
-
-
 def _refuse_merge(bundle):
     """git refreshes no unmerged index, so the files could not follow the refs, and the owner's
     merge commit would then put the old pages and ledger back."""
     if git(bundle, "ls-files", "-u", "-z") or os.path.lexists(bundle.root / ".git/MERGE_HEAD"):
         refuse("a merge is in progress; the owner must finish or abort it")
-
-
-def _check_live(op, ref, new):
-    """The last look before the refs: the commit carries the live bytes it was made from, and the
-    live operands, their index entries and the ledger are still those (or have later proposals)."""
-    b, ledger = op.bundle, memory.MEMORY_FILE
-    _refuse_merge(b)
-    p._refuse_if_ledger_rewritten(b, ledger)
-    now = Operation(b, op.policy, op.id, op.document)
-    if now.result:
-        refuse(now.result.get("message", "the operation is already committed"))
-    if now.parent != op.parent or _branch(b) != ref:
-        refuse("the branch moved")
-    for path, was in op.before.items():
-        rel, live = path.relative_to(b.root).as_posix(), now.before[path]
-        if live != was and not (rel == ledger and (live or b"").startswith(was or b"")):
-            refuse(f"{rel} changed during the operation")
-        if _index_entry(b, rel) != _tree_entry(b, op.parent, rel):
-            refuse(f"{rel} has a staged change; the owner must settle it")
-    was, committed = op.before[b.root / ledger] or b"", blob(b, new, ledger)
-    if not committed.startswith(was):
-        refuse("the commit does not carry the exact live ledger")
-    if [r.get("receipt", {}).get("id") for r in _rows(committed[len(was):])] != [op.id] * len(op.expected):
-        refuse("the commit adds more than its own receipts to the live ledger")
-    kept = {line for line in (op.before[b.root / LOG] or b"").split(b"\n") if salvage_record(line)}
-    if not kept <= set((blob(b, new, LOG) or b"").split(b"\n")):
-        refuse("the commit does not carry every salvage record of the live log")
 
 
 def _epoch_problem(op, epoch):
@@ -524,7 +548,7 @@ def _epoch_problem(op, epoch):
 
 
 def name_unreadable_ledger(op):
-    """For the callers of `publish`, when `op` was refused before it: give `op.result` the code
+    """When `op` was refused before anything was done: give `op.result` the code
     E_PUBLICATION_LEDGER_UNREADABLE if unreadable uncommitted ledger rows are all that is in the way.
     Any sign of an effect, or a check that fails, leaves E_MEMORY_UNCERTAIN. Changes nothing else."""
     if op.unreadable is None:
@@ -546,72 +570,184 @@ def name_unreadable_ledger(op):
     except Exception:
         return
     op.result = {**op.result, "error": "E_PUBLICATION_LEDGER_UNREADABLE",
-                 "way_out": "keep the request and its operation_id. Recover any outstanding intent, "
-                            "then read okfy.publication.ledger_state: reconcile moves a torn fragment, "
-                            "the owner settles anything else. Then send the same request with a new attempt"}
+                 "way_out": "recover any outstanding intent, then read okfy.publication.ledger_state: "
+                            "reconcile moves a torn fragment, the owner settles anything else. "
+                            "Then stage the plan again"}
 
 
-def publish(op, host, lock, action, actor, changes, note="", observed=None):
-    """In place of `op.apply`, for the callers that hold `review_lock` (`lock` is what it yields)."""
-    b, attempt = op.bundle, host.attempt
-    if not isinstance(attempt, str) or not UUID_RE.fullmatch(attempt):
-        refuse("host.attempt must be a lowercase hyphenated UUID")
-    _refuse_merge(b)
-    p._refuse_if_ledger_rewritten(b, memory.MEMORY_FILE)
-    p._refuse_unreadable_ledger(b, "a memory mutation")
-    ref, epoch = _branch(b), _ref(b, EPOCH)
-    if not ref.startswith("refs/heads/"):
+def look(bundle, policy, plan_id, bases, requests=()):
+    """The plan's operation on the live bundle, for a caller that holds the review lock. When memory
+    cannot be written now, its `result` says why, or this raises."""
+    _refuse_merge(bundle)
+    op = PlanOperation(bundle, policy, plan_id, bases, requests)
+    if op.result:
+        name_unreadable_ledger(op)
+        return op
+    p._refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE)
+    p._refuse_unreadable_ledger(bundle, "a memory mutation")
+    if not _branch(bundle).startswith("refs/heads/"):
         refuse("HEAD must name a branch")
-    problem = _epoch_problem(op, epoch)
+    problem = _epoch_problem(op, _ref(bundle, EPOCH))
     if problem:
         op.result = op.uncertain(problem)
-        return op.result
-    try:
-        result = _apply_isolated(op, host.scratch, ref, action, actor, changes, note, observed)
-    except OSError as exc:
-        refuse(f"the isolated clone failed ({type(exc).__name__}); nothing was published")
-    if result.get("effect") != "committed":
-        # Whatever happened in the clone, the live bundle is untouched and nothing was announced.
-        op.result = result if "error" not in result else {
-            "error": "E_PUBLICATION_PREPARE", "effect": "refused", "operation_id": op.id,
-            "message": f"the isolated apply did not commit ({result['message']}); nothing was published",
-            "way_out": "inspect the precondition named here before retrying"}
-        return op.result
-    new = result["commit"]
-    evidence = op.verify(new)           # again, from the live repository's own objects
-    if git(b, "rev-parse", f"{new}^").decode("ascii").strip() != op.parent:
+    return op
+
+
+def core_pages(bundle):
+    """{path: bytes} of the pages under core/ in this worktree."""
+    out = {}
+    for base, _, names in os.walk(bundle.root / CORE):
+        for name in names:
+            if name.endswith(".md"):
+                path = regular_path(bundle, bundle.root / os.path.relpath(os.path.join(base, name), bundle.root))
+                out[path.relative_to(bundle.root).as_posix()] = path.read_bytes()
+    return dict(sorted(out.items()))
+
+
+def _check_live(bundle, staged, first=None):
+    """The plan's operation, once the live bundle is what the plan was staged on. A clone has neither
+    drafts nor the queue, so what those say about the plan's pages is asked here. `first`: the
+    operation of an earlier look; nothing but later proposal rows may have come since."""
+    op = look(bundle, staged.policy, staged.id, staged.bases, staged.requests)
+    if op.result:
+        if first is not None:
+            refuse(op.result.get("message", "the operation is already committed"))
+        return op
+    if op.parent != staged.old or _branch(bundle) != staged.ref:
+        refuse("the branch moved")
+    if checked_direct_policy(bundle) != staged.policy:
+        refuse("the write policy is not the committed one")
+    for path, live in op.before.items():
+        rel = path.relative_to(bundle.root).as_posix()
+        if first is not None and live != first.before[path] and not (
+                rel == memory.MEMORY_FILE and (live or b"").startswith(first.before[path] or b"")):
+            refuse(f"{rel} changed during the operation")
+        if _index_entry(bundle, rel) != _tree_entry(bundle, staged.old, rel):
+            refuse(f"{rel} has a staged change; the owner must settle it")
+    if {rel: digest(data) for rel, data in core_pages(bundle).items()} != staged.core_before:
+        refuse(f"a page under {CORE} is not as committed")
+    for data in staged.pages.values():
+        if data is not None:        # only the live bundle may have a corpus around it
+            p._check_proposal_sources(bundle, frontmatter.parse(p._text(data))[0])
+    retired = [cid for cid, data in staged.pages.items() if data is None and staged.bases[cid] != p.ABSENT]
+    if retired:
+        docs = {cid: doc for cid, doc in active_docs(bundle).items() if cid not in staged.pages}
+        for source in retired:
+            _check_retirement(bundle, docs, source)
+            for cid, (_, _, body) in docs.items():
+                if links_to(bundle, cid, body, source):
+                    refuse(f"{cid} links to {source}, which the plan retires")
+    return op
+
+
+def _tree_entries(bundle, rev):
+    """{path: (mode, object id)} of a commit, without the ledger and the log."""
+    out = {}
+    for line in git(bundle, "ls-tree", "-r", "-z", rev).split(b"\0")[:-1]:
+        meta, _, name = line.partition(b"\t")
+        mode, _, oid = meta.decode("ascii").split(" ")
+        out[os.fsdecode(name)] = mode, oid
+    for rel in (LOG, memory.MEMORY_FILE):
+        out.pop(rel, None)
+    return out
+
+
+def _commit_plan(op, staged):
+    """The plan's one commit on `old`, made from the final bytes alone. No ref names it. The log's
+    salvage records go along, as with any direct commit; pending proposal rows do not."""
+    b, old = op.bundle, staged.old
+    kept = (op.before[b.root / LOG] or b"")[len(blob(b, old, LOG) or b""):]
+    gap = b"" if not kept or staged.log.endswith(b"\n") or kept.startswith(b"\n") else b"\n"
+    files = {f"{cid}.md": data for cid, data in staged.pages.items() if digest(data) != staged.bases[cid]}
+    files[LOG] = staged.log + gap + kept
+    files[memory.MEMORY_FILE] = (blob(b, old, memory.MEMORY_FILE) or b"") + staged.rows
+    entries = {}
+    for rel, data in files.items():
+        oid = data if data is None else run_git(
+            b.root, "hash-object", "-w", "--stdin", input=data, capture_output=True,
+            check=True).stdout.decode("ascii").strip()
+        entries[rel] = oid and ((_tree_entry(b, old, rel) or ("100644",))[0], oid)
+    done = []       # "write: notes/a", one per step
+    for row in _rows(staged.rows):
+        receipt = row["receipt"]
+        if not done or done[-1][0] != receipt["request"]:
+            done.append((receipt["request"], receipt["operation"], []))
+        done[-1][2].append(row["target"])
+    seq = (staged.write_origin or {}).get("seq")
+    message, author = p._attributed(
+        f"{write_origin_subject(staged.write_origin)}: "
+        + "; ".join(f"{action}: {', '.join(pages)}" for _, action, pages in done)
+        + f"\n\nOkfy-Operation: {staged.id}" + (f"\n{REVIEW_SEQ_TRAILER}: {seq[0]}-{seq[1]}" if seq else ""),
+        staged.actor, "\n")
+    # commit-tree reads user.* itself, but signs only when told to.
+    sign = run_git(b.root, "config", "--type=bool", "--get", "commit.gpgsign", capture_output=True)
+    new = run_git(b.root, "commit-tree", *(["-S"] if sign.stdout.strip() == b"true" else []),
+                  "-p", old, _tree_with(b, old, entries), input=(message + "\n").encode(),
+                  env=dict(zip(("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL"), author or ())),
+                  capture_output=True, check=True).stdout.decode("ascii").strip()
+    if git(b, "rev-parse", f"{new}^@").decode("ascii").split() != [old]:
         refuse("the commit does not follow the verified base")
-    intent = {"version": 1, "attempt": attempt, "operation_id": op.id, "request": op.request,
-              "ref": ref, "old": op.parent, "new": new, "epoch": {"old": epoch}}
-    for key, rel in (("memory", memory.MEMORY_FILE), ("log", LOG)):
-        data = op.before[b.root / rel] or b""
-        intent[key] = {"length": len(data), "sha256": digest(data)}
-    intent["epoch"]["new"] = _epoch_oid(b, intent, "published", write=True)
+    if _tree_entries(b, new) != staged.tree:
+        refuse("the commit is not the plan's final state")
+    return new
+
+
+def publish(bundle, staged, host, lock):
+    """Publish a staged plan, for the caller that holds `review_lock` (`lock` is what it yields).
+
+    Until `host.ready` was asked there is no attempt, and until `host.record` returned nothing can
+    move a ref: whatever is wrong up to there, nothing of the plan was or will be published."""
+    op = _check_live(bundle, staged)
+    if op.result:
+        return op.result
+
+    def stopped(code, what, exc, way_out, **more):
+        return {"error": code, "effect": "refused", "operation_id": op.id, "message":
+                f"{what} ({type(exc).__name__}); no ref was touched", **more, "way_out": way_out}
+    epoch = _ref(bundle, EPOCH)
+    try:
+        new = _commit_plan(op, staged)
+    except (OSError, subprocess.CalledProcessError) as exc:
+        return stopped("E_PUBLICATION_PREPARE", "the plan's commit could not be made", exc,
+                       "inspect the bundle repository, then stage the plan again")
+    evidence = op.verify(new)
+    try:
+        attempt = host.ready({"version": 1, "plan_id": op.id, "ref": staged.ref, "old": staged.old, "new": new,
+                              "request": op.request, "steps": list(staged.steps), "core": dict(staged.core)})
+        if not isinstance(attempt, str) or not UUID_RE.fullmatch(attempt) or attempt == op.id or (
+                epoch.strip("0") and _read_epoch(bundle, epoch)["attempt"] == attempt):
+            raise ValueError("not a fresh attempt")
+    except Exception as exc:
+        return stopped("E_PUBLICATION_READY", "the host opened no attempt", exc,
+                       "stage the plan again when the host can store an attempt")
+    _check_live(bundle, staged, op)         # ready() may have taken any amount of time
+    intent = {"version": 2, "attempt": attempt, "operation_id": op.id, "request": op.request,
+              "ref": staged.ref, "old": staged.old, "new": new, "epoch": {"old": epoch},
+              # What the refresh replaces. Rows after the committed ledger are not the plan's.
+              "memory": _extent(blob(bundle, staged.old, memory.MEMORY_FILE) or b""),
+              "log": _extent(op.before[bundle.root / LOG] or b"")}
+    intent["epoch"]["new"] = _epoch_oid(bundle, intent, "published", write=True)
     intent.update(plan=_plan(intent, evidence), phase="intent", outcome="unknown")
-    _check_live(op, ref, new)
     try:
         host.record(json.loads(_canonical(intent)))
     except Exception as exc:
-        op.result = {"error": "E_PUBLICATION_INTENT", "effect": "refused", "operation_id": op.id,
-                     "message": f"the host did not store the intent ({type(exc).__name__}); "
-                                "no ref was touched", "intent": intent,
-                     "way_out": "restore the host's storage, then retry with a new attempt"}
-        return op.result
+        return stopped("E_PUBLICATION_INTENT", "the host did not store the intent", exc,
+                       "recover the attempt if it may be stored; then stage the plan again", intent=intent)
     try:
-        _check_live(op, ref, new)       # record() may have taken any amount of time
+        _check_live(bundle, staged, op)     # and so may record()
         # The epoch first: git renames the refs one by one, and a crash in between must be
         # visible from the repository alone (an epoch naming a commit the branch lacks).
-        _transaction(b, lock, f"okfy publish {attempt}",
+        _transaction(bundle, lock, f"okfy publish {attempt}",
                      f"update {EPOCH} {intent['epoch']['new']} {epoch}",
-                     f"update {ref} {new} {op.parent}")
+                     f"update {staged.ref} {new} {staged.old}")
     except (ValueError, OSError) as exc:
         blocked = str(exc)
     else:
         blocked = None
-    op.result = _record(host, _resolve(b, lock, op, intent))
-    if blocked and "error" in op.result:
-        op.result["message"] += f": {blocked}"
-    return op.result
+    out = _record(host, _resolve(bundle, lock, op, intent))
+    if blocked and "error" in out:
+        out["message"] += f": {blocked}"
+    return out
 
 
 # --- after the fact -------------------------------------------------------------------------------
@@ -622,26 +758,25 @@ def _plan(intent, evidence):
 
 
 def _receipt_bases(bundle, intent):
-    """The operands and bases the intent's commit claims for its operation. Only a claim: `verify`
+    """The pages and first bases the intent's commit claims for its plan. Only a claim: `verify`
     compares it with the blobs and changed paths, and `plan` with what the host stored."""
     new, bases = intent["new"], {}
     old = blob(bundle, f"{new}^", memory.MEMORY_FILE) or b""
     for row in _rows((blob(bundle, new, memory.MEMORY_FILE) or b"")[len(old):]):
-        receipt, cid = row.get("receipt"), row.get("target")
-        if isinstance(receipt, dict) and receipt.get("id") == intent["operation_id"]:
-            if not isinstance(cid, str):
-                refuse("malformed receipt")
-            bases[cid] = row.get("base_sha256") or p.ABSENT
+        if not isinstance(row.get("target"), str):
+            refuse("malformed receipt")
+        bases.setdefault(row["target"], row.get("base_sha256") or p.ABSENT)
     return bases
 
 
-def _bind(bundle, intent, request):
-    """The operation this intent describes, after checking it against the request, if there is one,
-    and against its commit. When git cannot read that commit, `result` holds what to say unless
+def _bind(bundle, intent):
+    """The plan this intent describes, after checking it against its commit. When git cannot read
+    that commit, `result` holds what to say unless
     `_prove_not_landed` finds more; nothing may then be taken from the commit or its operands."""
     try:
         oids = [intent["old"], intent["new"], *intent["epoch"].values()]
-        ok = (intent["version"] == 1 and set(intent) == {*_FIXED, "plan", "phase", "outcome"}
+        ok = (type(intent["version"]) is int and intent["version"] == 2
+              and set(intent) == {*_FIXED, "plan", "phase", "outcome"}
               and set(intent["epoch"]) == {"old", "new"} and all(_OID.fullmatch(o) for o in oids)
               and UUID_RE.fullmatch(intent["attempt"]) and UUID_RE.fullmatch(intent["operation_id"])
               and _SHA256.fullmatch(intent["request"])
@@ -650,25 +785,20 @@ def _bind(bundle, intent, request):
         ok = False
     if not ok:
         refuse("not a publication intent this version wrote")
-    op = Operation(bundle, checked_direct_policy(bundle), intent["operation_id"],
-                   {"bases": {}} if request is None else request, probe=False)
-    if request is None:
-        op.request = intent["request"]      # `verify` holds every receipt to it
-    elif op.request != intent["request"]:
-        refuse("the request is not the one this intent was made for")
+    op = PlanOperation(bundle, checked_direct_policy(bundle), intent["operation_id"], {}, probe=False)
+    op.request = intent["request"]      # `verify` holds the rows to it
     if _epoch_oid(bundle, intent, "published") != intent["epoch"]["new"]:
         refuse("the intent does not match its commit")
     try:
-        if request is None:
-            op.expected = _receipt_bases(bundle, intent)
+        op.expected = _receipt_bases(bundle, intent)
         evidence = op.verify(intent["new"])
     except ValueError as exc:
         if not isinstance(exc.__cause__, (OSError, subprocess.CalledProcessError)):
             raise           # read, and it says something else
         # No ref names an unpublished commit, so git may prune it.
-        op.result = {"way_out": "keep the intent. A host that still has the original request may send "
-                                "it again with the SAME operation_id and a new attempt: at most "
-                                "one of them publishes. Do not rebuild a request from the intent"}
+        op.result = {"way_out": "keep the intent. The same steps may be staged again under the SAME "
+                                "plan_id and published with a new attempt: at most one of them "
+                                "publishes. Do not rebuild a plan from the intent"}
         return op
     if _plan(intent, evidence) != intent["plan"]:
         refuse("the intent does not match its commit")
@@ -691,15 +821,14 @@ def _reading(bundle):
         os.close(fd)
 
 
-def status(bundle, intent, request=None):
+def status(bundle, intent):
     """What became of an attempt, without changing anything: no lock file, index refresh or ref.
 
     `effect` is `committed` (with `settlement`, `files` and `index`), `refused` (proven not
-    published) or `uncertain`. `intent` is what the Host stored and is trusted as that. `request`
-    is what `evolution.write_request` or `reorganize_request` returns for the original arguments;
-    a caller that still has them should pass it. Without it, the operands are read from the
-    intent's commit and must match the intent's request digest and `plan` exactly."""
-    op = _bind(bundle, intent, request)
+    published) or `uncertain`, then with `locks` when git's own lock files are there. `intent` is what
+    the Host stored and is trusted as that. The pages are read from the intent's commit and must
+    match the intent's request digest and `plan` exactly."""
+    op = _bind(bundle, intent)
     try:
         with _reading(bundle):
             return _outcome(bundle, op, intent, _position(bundle, op, intent))
@@ -1070,14 +1199,14 @@ def operation_status(bundle, operation_id, request):
     return op.result or op.uncertain("no committed receipt; that alone does not prove no effect")
 
 
-def recover(bundle, intent, request=None, host=None):
+def recover(bundle, intent, host=None):
     """Finish what `status` found: settle a published attempt forward, or fence one that never
-    moved the refs so that it cannot any more. Safe to repeat; never applies the operation.
+    moved the refs so that it cannot any more. Safe to repeat; never applies a step.
 
     Only for an outstanding attempt (recorded phase `intent` or `pending`). Any other is answered
     like `status`: an old version it finds is a later act of the owner, and stays. So pass the
-    latest intent the Host stored. `request` as for `status`."""
-    op = _bind(bundle, intent, request)
+    latest intent the Host stored."""
+    op = _bind(bundle, intent)
     try:
         with p.review_lock(bundle, direct=True, wait=False) as lock:
             out = _resolve(bundle, lock, op, intent)

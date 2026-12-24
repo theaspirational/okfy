@@ -4,8 +4,7 @@
 
 Standard library, git and okfy's core only; every bundle and actor is fictional. `_ref` used to read
 the branch name as ASCII: the ref transaction landed, the check after it raised, and files and index
-stayed old. That writer runs here as its own process, with the old reader put back. Set
-OKFY_UPGRADE_FROM to the `core/src` of an older checkout to run its real, unpatched code instead.
+stayed old. That writer runs here as its own process, with the old reader put back.
 """
 import json
 import os
@@ -17,19 +16,22 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from okfy import evolution, frontmatter, proposals, publication
+from okfy import evolution, frontmatter, publication
 from okfy.bundle import Bundle
 from okfy.init import init_bundle
+from okfy.plan import Plan
 
 ACTOR, LEDGER, ZEROS = "fixture/1", "meta/memory.jsonl", "0" * 40
 NESTED = "тема/größe/記憶"
-OLD_SRC = os.environ.get("OKFY_UPGRADE_FROM")
 
 
 class FileHost:
     def __init__(self, base, attempt):
         self.attempt, self.scratch = attempt, base / "scratch"
         self.file, self.calls = base / "host" / f"{attempt}.json", 0
+
+    def ready(self, announcement):
+        return self.attempt
 
     def record(self, intent):
         self.calls += 1
@@ -46,11 +48,22 @@ def old_ref(bundle, ref):
     return "0" * len(evolution.head(bundle))
 
 
-def writer(base, call, attempt, patched):
-    if patched:
-        publication._ref = old_ref
-    out = proposals.write_direct(Bundle(base / "bundle"), **json.loads(call), host=FileHost(base, attempt))
-    print(json.dumps({"module": publication.__file__, "out": out}))
+def publish(bundle, call, host):
+    """`call`, a direct write, as a plan of one step under the call's operation_id."""
+    call = dict(call)
+    plan, out = Plan.begin(bundle, host.scratch, call.pop("operation_id"), actor=call["actor"])
+    if plan is None:
+        return out
+    try:
+        plan.write(None, **call, operation_id=str(uuid.uuid4()))
+        return plan.publish(list(plan.steps), host)
+    finally:
+        plan.close()
+
+
+def writer(base, call, attempt):
+    publication._ref = old_ref
+    print(json.dumps(publish(Bundle(base / "bundle"), json.loads(call), FileHost(base, attempt))))
 
 
 class Case(unittest.TestCase):
@@ -70,6 +83,7 @@ class Case(unittest.TestCase):
         self.root, self.branch = self.base / "bundle", branch
         for name in ("empty", "scratch", "host"):
             (self.base / name).mkdir(parents=True)
+        (self.base / "scratch").chmod(0o700)
         init_bundle(self.root, self.base / "empty")
         self.git("branch", "-M", branch)
         purpose = self.root / "meta/purpose.md"
@@ -96,7 +110,7 @@ class Case(unittest.TestCase):
 
     def write(self, call):
         host = FileHost(self.base, str(uuid.uuid4()))
-        return proposals.write_direct(self.bundle, **call, host=host), host
+        return publish(self.bundle, call, host), host
 
     def tree(self):
         """(worktree bytes, index entries) of the three paths a write of notes/a touches."""
@@ -137,15 +151,11 @@ class Publishing(Case):
 class Upgrade(Case):
     def old_writer(self, call):
         attempt = str(uuid.uuid4())
-        src = OLD_SRC or str(Path(publication.__file__).resolve().parents[1])
         done = subprocess.run(
-            [sys.executable, __file__, "--writer", str(self.base), json.dumps(call), attempt,
-             "" if OLD_SRC else "patched"], capture_output=True, text=True, timeout=60,
-            env={**os.environ, "PYTHONPATH": src, "PYTHONDONTWRITEBYTECODE": "1"})
+            [sys.executable, __file__, "--writer", str(self.base), json.dumps(call), attempt],
+            capture_output=True, text=True, timeout=60)
         self.assertEqual(done.returncode, 0, done.stderr)
-        said = json.loads(done.stdout)
-        self.assertEqual(Path(said["module"]).resolve().parents[1], Path(src).resolve())
-        return said["out"], FileHost(self.base, attempt)
+        return json.loads(done.stdout), FileHost(self.base, attempt)
 
     def test_interrupted_publication_is_finished_forward(self):
         for branch in (NESTED, "a\u2028b/c\u0085d"):
@@ -178,9 +188,9 @@ class Upgrade(Case):
                     self.assert_landed_once(call, new, old)
                 self.assertEqual(self.rev(publication.EPOCH), intent["epoch"]["new"])
 
-                # The same request again is a replay; the next write lands once.
-                again, _ = self.write(call)
-                self.assertEqual((again["replayed"], again["commit"]), (True, new), again)
+                # The same plan ID is refused; the next write lands once.
+                with self.assertRaisesRegex(ValueError, "already used"):
+                    self.write(call)
                 self.assert_landed_once(call, new, old)
                 following = self.update("Three.")
                 out, _ = self.write(following)
@@ -226,6 +236,6 @@ class ExactRef(Case):
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--writer"]:
-        writer(Path(sys.argv[2]), *sys.argv[3:6])
+        writer(Path(sys.argv[2]), *sys.argv[3:5])
     else:
         unittest.main()

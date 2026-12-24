@@ -5,28 +5,32 @@ their history is not something this file can verify.
 
 ## Unreleased
 
-### Memory writes can be published by Git refs, with a read-only status
+### A memory plan can be published by Git refs as one commit, with a read-only status
 
-`write_direct` and `evolution.reorganize` take an optional `host` (`okfy.publication.Host`).
-With it the change is applied once in an isolated clone, the caller stores a compact intent, and
+`okfy.plan.Plan` applies an ordered list of direct writes, moves, merges and deletes in a private clone, with
+all their checks, and `publish` makes one commit of them under the plan's ID. The caller
+(`okfy.publication.Host`) opens an attempt and stores a compact intent after everything was checked, and
 only then do the branch and the epoch ref `refs/okfy/epoch` move together; files and index follow
 forward. `publication.status` says what became of an attempt without changing anything, and
 `publication.recover` settles a published attempt or fences one that never moved the refs, so a
 late git child cannot publish it. Drafts, staged edits, proposals and later ledger rows are kept;
-mixed refs and other unclear states are held. Both need only the stored intent: without the original
-request the changed pages are read from the intent's commit and must match its request digest and
-plan. Only an outstanding attempt is moved; one recorded as settled, diverged or fenced is only
+mixed refs and other unclear states are held. Pending proposals are never in the commit; they follow it in
+the live ledger. Both calls need only the stored intent: the steps are read from the intent's commit and
+must match its request digest and plan. Only an outstanding attempt is moved; one recorded as settled, diverged or fenced is only
 reported, so a page its owner later put back stays. If git has pruned the commit of an attempt,
 `recover` closes it as not published only when the refs and the branch's complete history prove
 that; a missing commit alone is held. A publication is refused while a merge is in
-progress, and status says `diverged` when a later commit dropped its receipts. Without `host`
-direct writes are unchanged, and the MCP tools pass one only on a private host connection (below).
+progress, and status says `diverged` when a later commit dropped its receipts. Ordinary direct writes
+are unchanged, and the MCP tools stage plans only on a private host connection (below). This replaces the
+unreleased `host` argument of `write_direct` and `evolution.reorganize`; version 1 intents are refused.
 `scripts/publication-harness.py` interrupts real writers to check this. See [evolutionary memory](docs/evolutionary-memory.md#publishing-by-git-refs-host).
 
 ### A private stdio host can publish through `okfy-mcp`
 
-With `OKFY_PUBLICATION_SCRATCH` set, `okfy_write` and `okfy_reorganize` take an `attempt` and publish
-by refs only after the client confirmed, on the same connection, that it stored the intent;
+With `OKFY_PUBLICATION_SCRATCH` set, `okfy_plan_begin` opens a plan, `okfy_write` and `okfy_reorganize` stage
+steps in it by `plan_id`, and `okfy_plan_publish` publishes it by refs only after the client confirmed, on the
+same connection, that it opened an attempt and stored the intent; `okfy_plan_discard` drops it.
+`okfy_publication_status` asks about a stored intent and
 `okfy_publication_recover` settles a stored one, also after a cancelled call or a lost connection.
 No tool there files a proposal: `okfy_propose` is absent and a proposal-only write is refused. Without the variable the tools are unchanged, and
 `--http` refuses it. See [the adapter's README](adapters/mcp/README.md#private-publication-host-stdio).
@@ -50,8 +54,8 @@ command was not recorded and names the proposal files that HEAD has and the work
 them. The other tools and their answers are unchanged. See
 [reconciling after an interruption](docs/evolutionary-memory.md#reconciling-after-an-interruption).
 
-On that connection `okfy_write` and `okfy_reorganize` answer `E_PUBLICATION_LEDGER_UNREADABLE` instead of
-`E_MEMORY_UNCERTAIN`, with the same five fields and `effect: "uncertain"`, when they stop before the intent
+On that connection `okfy_plan_begin` and `okfy_plan_publish` answer `E_PUBLICATION_LEDGER_UNREADABLE` instead of
+`E_MEMORY_UNCERTAIN`, with the same five fields and `effect: "uncertain"`, when they stop before the attempt
 only because uncommitted ledger rows cannot be read. Other unclear states keep `E_MEMORY_UNCERTAIN`, and
 ordinary connections are unchanged. See
 [unreadable pending ledger](docs/evolutionary-memory.md#unreadable-pending-ledger).

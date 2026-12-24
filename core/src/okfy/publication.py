@@ -87,9 +87,12 @@ def _canonical(value):
 # --- refs -----------------------------------------------------------------------------------------
 
 def _ref(bundle, ref):
-    """The ref's object id, or zeros when it does not exist (a git failure raises)."""
-    out = git(bundle, "for-each-ref", "--format=%(objectname)%00%(refname)", ref).decode("ascii")
-    for line in out.splitlines():
+    """The ref's object id, or zeros when it does not exist (a git failure raises).
+
+    A branch name is UTF-8, as in `_branch`; other bytes raise. Only LF ends a line of git's answer:
+    `splitlines` would also cut inside a name, at U+0085 or U+2028, and call an existing ref absent."""
+    out = git(bundle, "for-each-ref", "--format=%(objectname)%00%(refname)", ref).decode("utf-8")
+    for line in out.split("\n"):
         oid, _, name = line.partition("\0")
         if name == ref:
             return oid

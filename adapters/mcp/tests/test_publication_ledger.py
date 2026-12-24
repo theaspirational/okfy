@@ -1,4 +1,4 @@
-"""`okfy_publication_ledger` through the real `serve` process. Fictional bundles only.
+"""`okfy_publication_ledger` and `okfy_publication_salvage` through the real `serve` process. Fictional bundles only.
 
 Standard library plus the adapter's own dependencies, so it runs without pytest too:
 python3 -m unittest adapters/mcp/tests/test_publication_ledger.py"""
@@ -13,6 +13,8 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
+from urllib.parse import unquote_to_bytes
 
 from okfy import evolution, frontmatter, proposals, publication
 from okfy.bundle import Bundle
@@ -77,7 +79,7 @@ class Server:
         return json.loads(result["content"][0]["text"])
 
 
-class PublicationLedger(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         made = tempfile.TemporaryDirectory()
         self.addCleanup(made.cleanup)
@@ -156,6 +158,8 @@ class PublicationLedger(unittest.TestCase):
             self.assertEqual(out[key], value, key)
         return out
 
+
+class PublicationLedger(Fixture):
     def test_only_on_the_private_connection(self):
         with Server(self.base, private=False) as plain, Server(self.base) as private:
             self.assertNotIn(TOOL, {t["name"] for t in plain.ask("tools/list")["tools"]})
@@ -336,6 +340,318 @@ class PublicationLedger(unittest.TestCase):
         while not ready():
             self.assertLess(time.monotonic(), end, "timed out")
             time.sleep(0.05)
+
+
+# A writer that is killed at one point of `salvage`: `python -c DIE <bundle> <point>`, expected on stdin.
+DIE = """
+import json, os, signal, sys
+from okfy import proposals, publication
+from okfy.bundle import Bundle
+real, seen = publication._sync, []
+def die(*_):
+    os.kill(os.getpid(), signal.SIGKILL)
+def sync(path):
+    seen.append(path)
+    if len(seen) == int(sys.argv[2]):
+        die()
+    real(path)
+publication._sync = sync
+if sys.argv[2] == "0":
+    proposals.os.replace = die
+publication.salvage(Bundle(sys.argv[1]), json.load(sys.stdin))
+"""
+
+
+class Salvage(Fixture):
+    TOOL = "okfy_publication_salvage"
+
+    def setUp(self):
+        super().setUp()
+        self.write()
+        self.log = self.root / "log.md"
+        self.base_log = self.log.read_bytes()
+
+    def tear(self, *words, cut=40):
+        """Whole pending proposals, then the start of one more row; returns (rows, fragment)."""
+        rows = b"".join(self.propose(word) for word in words)
+        torn = (rows or self.committed())[:cut]
+        with open(self.ledger, "ab") as fh:
+            fh.write(torn)
+        return rows, torn
+
+    def salvage(self, expected, server=None):
+        self.look(server)               # opens the connection
+        out = (server or self.server).call(self.TOOL, expected=expected)
+        self.assertLessEqual({"version", "effect", "replayed", "reason", "fragment", "ledger"}, set(out))
+        for word in ("secret text", "charter", ACTOR, "ghp_"):
+            self.assertNotIn(word, json.dumps(out))
+        return out
+
+    def refused(self, expected, reason=""):
+        before = self.snapshot()
+        out = self.salvage(expected)
+        self.assertEqual((out["effect"], out["error"]), ("refused", "E_LEDGER_SALVAGE"), out)
+        self.assertIn(reason, out["reason"])
+        self.assertEqual((out["fragment"], out["ledger"]), (None, None))
+        self.assertEqual(self.snapshot(), before)
+        return out
+
+    def salvaged(self, expected, rows, torn, replayed=False):
+        out = self.salvage(expected)
+        self.assertEqual((out["effect"], out["replayed"], out["reason"]), ("salvaged", replayed, None), out)
+        self.assertEqual(out["fragment"], extent(torn))
+        self.assertEqual(out["ledger"], self.look())
+        self.assertEqual(out["ledger"]["state"], "valid")
+        self.assertEqual(self.ledger.read_bytes(), self.committed() + rows)
+
+    def records(self, data=None):
+        lines = (self.log.read_bytes() if data is None else data).split(b"\n")
+        return [line for line in lines if b" salvage: " in line]
+
+    def publish(self, content="Published."):
+        self.look()
+        server, attempt = self.server, str(uuid.uuid4())
+        server.send("tools/call", name="okfy_write", arguments={
+            "concept_id": "notes/a", "actor": ACTOR, "content": content, "attempt": attempt,
+            "expect_sha256": evolution.digest((self.root / "notes/a.md").read_bytes())})
+        call = server.ids
+        while True:
+            message = json.loads(server.proc.stdout.readline())
+            if message.get("method") == "host/command":
+                self.intent = message["params"]["intent"]
+                server.line({"id": message["id"], "result": {"stored": True}})
+            elif message.get("id") == call:
+                return json.loads(message["result"]["content"][0]["text"])
+
+    def test_only_on_the_private_connection(self):
+        with Server(self.base, private=False) as plain:
+            self.assertNotIn(self.TOOL, {t["name"] for t in plain.ask("tools/list")["tools"]})
+
+    def test_several_proposals_and_the_next_publication(self):
+        queue = lambda: {p.name: p.read_bytes() for p in (self.root / "proposals").glob("*")}  # noqa: E731
+        rows, torn = self.tear("First", "Second", "Third")
+        draft = self.root / "notes/draft.md"
+        draft.write_text("My draft.")
+        filed, index, refs = queue(), self.git("ls-files", "-s"), self.git("for-each-ref")
+        self.assertEqual(self.publish()["effect"], "uncertain")     # what the tear blocks
+        self.salvaged(self.look(), rows, torn)
+        line, = self.records()
+        self.assertEqual(self.log.read_bytes(), self.base_log + line + b"\n")
+        self.assertRegex(line.decode(), r"^- \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ salvage: torn last row")
+        self.assertIn(hashlib.sha256(torn).hexdigest().encode(), line)
+        self.assertEqual(unquote_to_bytes(line.split(b"`")[1]), torn)
+        self.assertEqual((queue(), self.git("ls-files", "-s"), self.git("for-each-ref")), (filed, index, refs))
+
+        out = self.publish()
+        self.assertEqual((out["effect"], out["outcome"], out["settlement"]), ("committed", "published", "settled"))
+        log = self.git("show", "HEAD:log.md")
+        self.assertEqual((self.records(log), self.log.read_bytes()), ([line], log))
+        self.assertTrue(self.committed().startswith(self.git("show", f"HEAD~:{LEDGER}") + rows))
+        self.expect("valid", pending={**extent(b""), "rows": 0})
+        self.assertEqual((queue(), draft.read_text()), (filed, "My draft."))
+        # An independent one, after another tear at another place.
+        rows, again = self.tear("Fourth", cut=33)
+        self.salvaged(self.look(), rows, again)
+        self.assertEqual(self.publish("Again.")["settlement"], "settled")
+        self.assertEqual(len(self.records(self.git("show", "HEAD:log.md"))), 2)
+        self.assertEqual(self.publish("Third.")["settlement"], "settled")
+
+    def test_two_cuts_before_one_publication_and_an_in_place_write(self):
+        rows, torn = self.tear("First")
+        self.salvaged(self.look(), rows, torn)
+        self.tear(cut=12)
+        self.salvaged(self.look(), rows, self.committed()[:12])
+        lines = self.records()
+        self.assertEqual(len(lines), 2)
+        self.write("In place.")
+        self.assertEqual(self.records(self.git("show", "HEAD:log.md")), lines)
+
+    def test_killed_at_every_step(self):
+        """0: before the log is replaced; 1: replaced, not synced; 2: before its directory is
+        synced; 3: cut, not synced. The same call then finishes, once."""
+        for point, saved, cut in (("0", 0, False), ("1", 1, False), ("2", 1, False), ("3", 1, True)):
+            with self.subTest(point=point):
+                rows, torn = self.tear("Row" + point)
+                expected, before = self.look(), len(self.records())
+                live = self.ledger.read_bytes()
+                died = subprocess.run([sys.executable, "-c", DIE, str(self.root), point],
+                                      input=json.dumps(expected), text=True, capture_output=True)
+                self.assertEqual(died.returncode, -signal.SIGKILL, died.stderr)
+                self.assertEqual(self.ledger.read_bytes(), live[:-len(torn)] if cut else live)
+                self.assertEqual(len(self.records()) - before, saved)
+                if saved and not cut:
+                    self.assertEqual(self.publish()["effect"], "uncertain")
+                for replayed in (cut, True):
+                    self.salvaged(expected, rows, torn, replayed)
+                    self.assertEqual(len(self.records()) - before, 1)
+                self.assertEqual(self.publish(f"After {point}.")["settlement"], "settled")
+                self.assertEqual(self.records(self.git("show", "HEAD:log.md")), self.records())
+                self.refused(expected)
+
+    def test_saved_and_synced_before_the_cut(self):
+        rows, torn = self.tear("First")
+        expected, size, seen = self.look(), self.ledger.stat().st_size, []
+        real = publication._sync
+
+        def sync(path, fail=None):
+            seen.append((path, self.ledger.stat().st_size, len(self.records())))
+            if path == fail:
+                raise OSError("secret text")
+            real(path)
+        for fail in (self.log, self.root):
+            with mock.patch.object(publication, "_sync", lambda path, fail=fail: sync(path, fail)):
+                out = publication.salvage(self.bundle, expected)
+            self.assertEqual((out["effect"], out["reason"]), ("uncertain", "could not finish (OSError)"))
+            self.assertEqual(self.ledger.stat().st_size, size)
+        seen.clear()
+        with mock.patch.object(publication, "_sync", sync):
+            self.assertEqual(publication.salvage(self.bundle, expected)["effect"], "salvaged")
+        self.assertEqual(seen, [(self.log, size, 1), (self.root, size, 1), (self.ledger, size - len(torn), 1)])
+
+    def test_a_change_after_the_save_stops_the_cut(self):
+        self.tear("First")
+        expected, real = self.look(), publication._sync
+
+        def sync(path):
+            real(path)
+            if path == self.root:
+                with open(self.ledger, "ab") as fh:
+                    fh.write(b"x")
+        with mock.patch.object(publication, "_sync", sync):
+            out = publication.salvage(self.bundle, expected)
+        self.assertEqual(out["effect"], "uncertain")
+        self.assertTrue(self.ledger.read_bytes().endswith(b"x"))
+        self.refused(expected)
+
+    def test_similar_text_is_not_the_record(self):
+        rows, torn = self.tear("First")
+        expected = self.look()
+        good = evolution.salvage_line("2026-01-01T00:00:00Z", (len(self.committed() + rows), hashlib.sha256(
+            self.committed() + rows).hexdigest()), torn)
+        for fake in (b"  " + good, good + b" ", good.replace(b"2026-01-01T", b"2026-01-01 "),
+                     good.replace(b"%22", b"%27", 1), good.replace(b"%7B", b"%7b", 1), b"> " + good + b" seen"):
+            with self.subTest(fake=fake[:30]):
+                self.assertNotEqual(fake, good)
+                self.log.write_bytes(self.base_log + fake + b"\n")
+                self.salvaged(expected, rows, torn)
+                self.assertEqual(len(self.records()), 2)
+                self.assertTrue(self.log.read_bytes().startswith(self.base_log + fake + b"\n"))
+                self.assertEqual(self.publish()["effect"], "uncertain")
+                self.ledger.write_bytes(self.committed() + rows + torn)
+        self.log.write_bytes(self.base_log + good + b"\n")
+        self.salvaged(expected, rows, torn)
+        self.assertEqual(self.records(), [good])
+
+    def test_only_a_fragment_is_cut(self):
+        base, row = self.committed(), self.propose("First")
+        deep = b'{"a":' + b"[" * 200000
+        for tail in (row, row[:-1], b"{}", b"[]", row[:-1] + row[:30], row[:-1] + b"\0\0", b"\0" + row[:-1],
+                     row[:-1] + b"\xff", row[:40] + b"\n", row[:40] + b"\n" + row[:40], b"{}\n" + row[:40], deep):
+            with self.subTest(tail=tail[-20:], length=len(tail)):
+                self.ledger.write_bytes(base + row + tail)
+                seen = self.look()
+                self.refused(seen)
+                if seen["state"] != "unknown":      # nor when the caller calls it a fragment
+                    self.refused({**seen, "state": "torn", "pending": extent(row, rows=1),
+                                  "torn": extent(tail, kind="fragment")})
+        self.ledger.write_bytes(base.replace(b"fixture/1", b"fixture/2") + row + row[:40])
+        self.refused(self.look())
+
+    def test_expected_must_be_exact(self):
+        rows, torn = self.tear("First")
+        good = self.look()
+        for bad in ({}, {**good, "version": True}, {**good, "head": "0" * 40}, {**good, "extra": 1},
+                    {k: v for k, v in good.items() if k != "reason"}, {**good, "path": "log.md"},
+                    {**good, "committed": None}, {**good, "torn": {**good["torn"], "kind": "proposal"}},
+                    {**good, "pending": {**good["pending"], "rows": 2}},
+                    {**good, "torn": {**good["torn"], "sha256": "0" * 64}}):
+            self.refused(bad)
+        self.git("commit", "-q", "--allow-empty", "-m", "moved")
+        self.refused(good)
+        good = self.look()
+        with proposals.review_lock(self.bundle, direct=True):
+            before = self.snapshot()
+            self.assertEqual(self.server.call(self.TOOL, expected=good)["effect"], "refused")
+            self.assertEqual(self.snapshot(), before)
+        self.git("add", LEDGER)
+        self.refused(self.look(), "staged")
+        self.git("reset", "-q")
+        self.log.unlink()
+        self.refused(self.look(), "log.md is missing")
+        self.log.symlink_to(self.base / "elsewhere")
+        self.assertEqual(self.salvage(good)["effect"], "refused")
+        self.log.unlink()
+        self.log.write_bytes(self.base_log)
+        self.salvaged(self.look(), rows, torn)
+
+    def test_secret(self):
+        base, row, key = self.committed(), self.propose("First"), b"ghp_" + b"A1b2" * 9
+        for torn in (b'{"action": "update", "note": "' + key, b'{"note": "x\\n' + key + b'", "p',
+                     b'{"note": "\\u0067' + key[1:] + b'", "p', b'{"n": "' + key + b'", "p": "\xc3'):
+            with self.subTest(torn=torn[:20]):
+                self.ledger.write_bytes(base + row + torn)
+                self.refused(self.look(), "secret-shaped value (rule github-token)")
+
+    def test_other_log_changes_still_stop_a_publication(self):
+        rows, torn = self.tear("First")
+        self.salvaged(self.look(), rows, torn)
+        line, live = self.records()[0], self.log.read_bytes()
+        cut = (len(self.committed() + rows), hashlib.sha256(self.committed() + rows).hexdigest())
+        make = lambda kept, data: evolution.salvage_line("2026-01-01T00:00:00Z", kept, data) + b"\n"  # noqa: E731
+        refs = self.git("for-each-ref")
+        for bad in (live + b"- my note\n", live + b"\n", live[:-1], live + line + b"\n", b"x" + live,
+                    self.base_log + b"- my note\n" + line + b"\n", self.base_log[:-1] + line + b"\n",
+                    self.base_log + make((cut[0], "0" * 64), torn), self.base_log + make((10 ** 9, cut[1]), torn),
+                    self.base_log + make(cut, rows[:-1]), self.base_log + make(cut, b'{"a": "ghp_' + b"A1b2" * 9)):
+            with self.subTest(bad=bad[-60:]):
+                self.log.write_bytes(bad)
+                self.assertEqual(self.publish()["effect"], "uncertain")
+                self.assertEqual((self.git("for-each-ref"), self.log.read_bytes()), (refs, bad))
+        self.log.write_bytes(live)
+        self.git("add", "log.md")
+        self.assertNotIn(self.publish().get("effect"), ("committed",))
+        self.git("reset", "-q")
+        self.assertEqual(self.publish()["settlement"], "settled")
+
+    def test_drafts_and_line_ends(self):
+        """A draft in the log stays, and so does a committed last line without its LF."""
+        rows, torn = self.tear("First")
+        draft = self.base_log + b"my draft \xff\r\nhalf a line"
+        self.log.write_bytes(draft)
+        self.salvaged(self.look(), rows, torn)
+        self.assertEqual(self.log.read_bytes(), draft + b"\n" + self.records()[0] + b"\n")
+        self.log.write_bytes(self.base_log[:-1])
+        self.git("commit", "-qm", "owner", "--", "log.md")
+        self.tear()
+        self.salvaged(self.look(), rows, self.committed()[:40])
+        self.assertEqual(self.log.read_bytes(), self.base_log[:-1] + b"\n" + self.records()[0] + b"\n")
+        self.assertEqual(self.publish()["settlement"], "settled")
+
+    def test_heading_text_in_a_fragment(self):
+        """A fragment that quotes today's log heading cannot attract the next log line."""
+        today = time.strftime("## %Y-%m-%d").encode()
+        torn = b'{"note": "' + today + b" `x` [a](b.md) \r\0 \xc3"
+        with open(self.ledger, "ab") as fh:
+            fh.write(torn)
+        self.salvaged(self.look(), b"", torn)
+        line, = self.records()
+        self.assertEqual(self.publish()["settlement"], "settled")
+        self.assertEqual(self.records(self.git("show", "HEAD:log.md")), [line])
+
+    def test_interrupted_publication_carries_the_record(self):
+        """Refs moved, files did not: recovery brings the published log, record included."""
+        rows, torn = self.tear("First")
+        self.salvaged(self.look(), rows, torn)
+        live = {path: path.read_bytes() for path in (self.log, self.ledger, self.root / "notes/a.md")}
+        self.assertEqual(self.publish()["settlement"], "settled")
+        self.git("read-tree", "HEAD~")
+        for path, data in live.items():
+            path.write_bytes(data)
+        out = self.server.call("okfy_publication_recover",
+                               intent={**self.intent, "phase": "intent", "outcome": "unknown"})
+        self.assertEqual((out["outcome"], out["settlement"]), ("published", "settled"), out)
+        self.assertEqual(self.log.read_bytes(), self.git("show", "HEAD:log.md"))
+        self.assertEqual(len(self.records()), 1)
 
 
 if __name__ == "__main__":

@@ -353,10 +353,41 @@ Lengths are bytes, and a missing file or version counts as empty, as in the inte
 | `changed` | the committed rows are altered or missing in the file or the index. Also the state between the refs and the files of a publication: run `recover` first |
 | `unknown` | the lock is held, HEAD or the file moved meanwhile, only the line endings differ, or something could not be read. All measurements are `null`; ask again |
 
-No answer allows discarding bytes. A `proposal` without its LF is a filed proposal, and OKFy's next
-append supplies the LF; a `fragment` may be what is left of one. A `fragment` or `other`
-is the owner's to settle. `valid` is about this ledger only: not about the queue files, the pages,
+No answer by itself allows discarding bytes. A `proposal` without its LF is a filed proposal, and OKFy's next
+append supplies the LF; a `fragment` may be what is left of one, and `salvage` below can move it.
+An `other` is the owner's to settle. `valid` is about this ledger only: not about the queue files, the pages,
 the rest of the index, or whether the rows already in HEAD are readable.
+
+<a id="salvaging-a-torn-fragment"></a>**Salvaging a torn fragment.** `publication.salvage(bundle, expected)` moves the torn end of the
+ledger into `log.md`, so that memory can be written again. `expected` is the complete `ledger_state`
+answer with `state: "torn"` and `kind: "fragment"`. Under the exclusive review lock HEAD, the ledger's
+index entry and every ledger byte must still be exactly that; only `reason` is not compared. Then:
+
+1. One line at the **end** of `log.md` records the UTC time, the reason, the length and SHA256 of the
+   ledger bytes that stay, and the fragment's SHA256 and exact bytes, percent-encoded
+   (`urllib.parse.unquote_to_bytes` gives them back). The file and its directory are synced.
+2. Everything is compared again, and the ledger is cut back to its last line end and synced.
+
+It makes no commit, ref, object or index change and keeps every other byte, also a draft in `log.md`.
+Every answer has `version`, `effect`, `replayed`, `reason`, `fragment` and `ledger`; it never quotes
+the bundle:
+
+| `effect` | Meaning |
+|---|---|
+| `salvaged` | the fragment is in `log.md` and the ledger is `valid`: `ledger` is its new `ledger_state`. `replayed` when an earlier call had already cut it |
+| `refused` (`E_LEDGER_SALVAGE`) | this call changed neither file. Read `ledger_state` again |
+| `uncertain` (`E_MEMORY_UNCERTAIN`) | it failed after it began. The fragment is in the ledger, in `log.md` or in both. Repeat with the same `expected` |
+
+A repeat after a crash finds the record only by reading a whole line back and comparing the kept
+bytes and the fragment, so it neither doubles it nor takes similar text for it. Refused: every other
+state and kind, a fragment that holds a whole JSON value (two rows glued together, or a row with
+padding after it), a secret-shaped fragment (the reason names only the scanner's rule), a staged ledger,
+a merge in progress, an index older than the last publication, a held lock, a deleted `log.md`. The
+owner settles those. The scanner knows whole keys: one cut off by the tear itself may be too short for it.
+
+The next direct write, published or in place, accepts an uncommitted `log.md` that is HEAD's version
+plus only such records, each once and each for a cut in this very ledger, and commits them with its own
+line. Any other uncommitted change of `log.md` stops it as before.
 
 **What a refresh touches.** A page or index entry moves only if it is exactly the old version;
 the new version is left as it is. Anything else is a draft or a staged edit: it is kept and

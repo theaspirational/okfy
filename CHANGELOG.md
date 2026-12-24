@@ -36,6 +36,13 @@ committed rows plus only complete proposal rows, as lengths and SHA256 without c
 altered committed rows, invalid rows and a last row without its line end apart. It is read-only. See
 [checking the pending ledger](docs/evolutionary-memory.md#checking-the-pending-ledger).
 
+`okfy_publication_salvage(expected)`, there too, takes such an answer that reports a torn fragment
+and, if HEAD, index and every byte are still the same, saves the fragment as one line at the end of
+`log.md` before it cuts the ledger back to its last line end. Whole rows, altered or invalid rows and
+secret-shaped fragments are refused unchanged. The next memory commit accepts and carries exactly such
+lines; any other uncommitted change of `log.md` still stops it. See
+[salvaging a torn fragment](docs/evolutionary-memory.md#salvaging-a-torn-fragment).
+
 ### Every verb that commits waits its turn
 
 `refine`, `dismiss`, `stale`, `ledger add`, `dissent add`/`waive`, `eval run`/`verdict` and

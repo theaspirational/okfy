@@ -250,6 +250,11 @@ and never committed in place. An unusable value, or `--http`, refuses to start.
   SHA256 without content, and is listed on this connection only. The answer is
   [`okfy.publication.ledger_state`](../../docs/evolutionary-memory.md#checking-the-pending-ledger).
   Treat an answer without `state` as `unknown`.
+- `okfy_publication_salvage(expected)` moves the torn last fragment such an answer reported (`torn`,
+  kind `fragment`) into `log.md` and cuts it from the ledger. Pass that answer complete and unchanged.
+  Listed on this connection only; no record request. The answer is
+  [`okfy.publication.salvage`](../../docs/evolutionary-memory.md#salvaging-a-torn-fragment).
+  After a lost answer, repeat with the same `expected`.
 - Other calls are answered meanwhile.
 - After cancelling the tool call, or losing the connection, the outcome is **uncertain**: the
   publication may have happened, and neither a result nor the second request is promised. Call

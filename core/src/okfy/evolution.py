@@ -12,9 +12,9 @@ import stat
 import subprocess
 import uuid
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, quote_from_bytes, unquote_to_bytes
 
-from okfy import frontmatter, memory, proposals as p
+from okfy import frontmatter, memory, proposals as p, secrets
 from okfy.actor import check_actor, utc_now
 from okfy.bundle import listing_paths
 from okfy.gitenv import run_git
@@ -181,6 +181,79 @@ def pending_rows(data):
     return rows, None
 
 
+# The one `log.md` line that keeps what `publication.salvage` cuts from the ledger. Percent-encoded,
+# so no fragment can end the line, form a heading `append_log` looks for, or be read as Markdown.
+_SALVAGE = re.compile(
+    rb"- (\S+) salvage: torn last row of meta/memory\.jsonl, no line end and not JSON, cut after byte "
+    rb"(\d{1,15}) \(sha256 ([0-9a-f]{64})\); fragment sha256 ([0-9a-f]{64}), percent-encoded: `([^`]+)`")
+_ESCAPE = re.compile(r"\\(u[0-9a-fA-F]{4}|[^u])")
+
+
+def salvage_line(at, kept, fragment):
+    """`kept`: (length, sha256) of the ledger bytes before the fragment."""
+    return (f"- {at} salvage: torn last row of {memory.MEMORY_FILE}, no line end and not JSON, cut after "
+            f"byte {kept[0]} (sha256 {kept[1]}); fragment sha256 {digest(fragment)}, percent-encoded: "
+            f"`{quote_from_bytes(fragment, safe='')}`").encode("ascii")
+
+
+def salvage_record(line):
+    """((length, sha256) of the kept bytes, fragment) when `line` is exactly what `salvage_line`
+    writes, else None."""
+    found = _SALVAGE.fullmatch(line)
+    if not found:
+        return None
+    at, kept, fragment = found[1].decode("utf-8", "replace"), (int(found[2]), found[3].decode()), \
+        unquote_to_bytes(found[5])
+    same = memory._usable_at(at) and salvage_line(at, kept, fragment) == line
+    return (kept, fragment) if same else None
+
+
+def fragment_problem(data):
+    """Why the ledger's last bytes `data` may not be cut into `log.md`; None when they may. The
+    reason names no content."""
+    if not data or b"\n" in data:
+        return "not one row without its line end"
+    text = data.decode("utf-8", "replace")
+    try:
+        json.loads(data.decode("utf-8"))
+        return "the last row is whole JSON"
+    except (ValueError, RecursionError):
+        pass
+    # Something glued to a whole row (NULs after a power loss, a second row) must not take it along.
+    try:
+        json.JSONDecoder().raw_decode(text[max(text.find("{"), 0):])
+        return "the last bytes hold a whole JSON value"
+    except ValueError:
+        pass
+    except RecursionError:
+        return "the last bytes are nested too deeply to judge"
+    # As written, and with JSON's escapes undone: in `\nsk-...` the `n` would hide the key.
+    plain = _ESCAPE.sub(lambda m: chr(int(m[1][1:], 16)) if len(m[1]) > 1
+                        else {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}.get(m[1], m[1]), text)
+    found = secrets.scan_values([text, plain])
+    return f"the last bytes hold a secret-shaped value (rule {found[0][0]})" if found else None
+
+
+def only_salvaged(committed, live, ledger):
+    """True when `log.md` is its committed bytes and then only records of cuts from this very
+    `ledger`, each once: the one uncommitted log change a memory commit may take along."""
+    committed, ledger = committed or b"", ledger or b""
+    added = live[len(committed):]
+    if not live.startswith(committed):
+        return False
+    if committed and not committed.endswith(b"\n"):
+        if not added.startswith(b"\n"):
+            return False
+        added = added[1:]
+    if not added.endswith(b"\n"):
+        return False
+    records = [salvage_record(line) for line in added[:-1].split(b"\n")]
+    if None in records or len(set(records)) != len(records):
+        return False
+    return all(len(ledger) >= size and digest(ledger[:size]) == sha256 and not fragment_problem(fragment)
+               for (size, sha256), fragment in records)
+
+
 class ReceiptConflict(ValueError):
     pass
 
@@ -263,7 +336,9 @@ class Operation:
             if rel != memory.MEMORY_FILE:
                 # A crash may replace or retire a concept before even the
                 # first receipt row. Don't attribute dirty bytes to HEAD.
-                if actual != committed:
+                if actual != committed and not (
+                        rel == "log.md" and actual is not None and only_salvaged(
+                            committed, actual, self.before[b.root / memory.MEMORY_FILE])):
                     return f"{rel} differs from committed bytes"
                 continue
             # Only pending proposal rows may ride alongside a direct receipt.

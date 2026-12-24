@@ -93,6 +93,11 @@ CODES: dict[str, dict] = {
         "summary": "memory mutation failed; the before-images were restored at unchanged HEAD",
         "way_out": "inspect the bundle repository before retrying",
     },
+    "E_LEDGER_SALVAGE": {
+        "kind": "error",
+        "summary": "the end of meta/memory.jsonl was not moved into log.md; neither file was changed",
+        "way_out": "read okfy.publication.ledger_state again and salvage only the torn fragment it reports; the owner settles anything else",
+    },
     "E_PUBLICATION_INTENT": {
         "kind": "error",
         "summary": "the host did not store the intent of a published memory write; no ref was touched",

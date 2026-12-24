@@ -31,13 +31,16 @@ import json
 import os
 import re
 import subprocess
+import stat
 import tempfile
 from pathlib import Path
 from typing import Protocol
 
 from okfy import memory, proposals as p
+from okfy.actor import utc_now
 from okfy.bundle import Bundle
-from okfy.evolution import Operation, _rows, blob, digest, git, head, pending_rows, refuse, regular_path
+from okfy.evolution import (Operation, _rows, blob, digest, fragment_problem, git, head, pending_rows,
+                            refuse, regular_path, salvage_line, salvage_record)
 from okfy.gitenv import run_git
 from okfy.index import index_path
 from okfy.validate import checked_direct_policy, ledger_prefix_check
@@ -449,11 +452,12 @@ def _apply_isolated(op, scratch, ref, action, actor, changes, note, observed):
         clone = Bundle(root)
         if head(clone) != op.parent:
             refuse("the branch moved while the clone was made")
-        # Pending proposal rows ride along with a direct commit (as in place). The clone's
-        # Operation checks that they are only that.
-        pending = op.before[b.root / memory.MEMORY_FILE]
-        if pending is not None:
-            (root / memory.MEMORY_FILE).write_bytes(pending)
+        # Pending proposal rows and salvage records ride along with a direct commit (as in place).
+        # The clone's Operation checks that they are only that.
+        for rel in (memory.MEMORY_FILE, LOG):
+            pending = op.before[b.root / rel]
+            if pending is not None:
+                (root / rel).write_bytes(pending)
         isolated = Operation(clone, op.policy, op.id, op.document)
         if isolated.result:
             return isolated.result
@@ -493,6 +497,9 @@ def _check_live(op, ref, new):
         refuse("the commit does not carry the exact live ledger")
     if [r.get("receipt", {}).get("id") for r in _rows(committed[len(was):])] != [op.id] * len(op.expected):
         refuse("the commit adds more than its own receipts to the live ledger")
+    kept = {line for line in (op.before[b.root / LOG] or b"").split(b"\n") if salvage_record(line)}
+    if not kept <= set((blob(b, new, LOG) or b"").split(b"\n")):
+        refuse("the commit does not carry every salvage record of the live log")
 
 
 def publish(op, host, lock, action, actor, changes, note="", observed=None):
@@ -722,9 +729,147 @@ def ledger_state(bundle):
         first = "unknown", "a writer, or a git child that outlived one, still holds the review lock", {}
     except Exception as exc:        # its text may quote the bundle
         first = "unknown", f"could not read the ledger ({type(exc).__name__})", {}
-    state, reason, seen = first
+    return _ledger_answer(*first)
+
+
+def _ledger_answer(state, reason, seen):
     return {"version": 1, "state": state, "reason": reason, "path": memory.MEMORY_FILE,
             **dict.fromkeys(("head", "file", "committed", "pending", "torn")), **seen}
+
+
+# --- salvage --------------------------------------------------------------------------------------
+
+def _sync(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _same_ledger(answer, expected):
+    """Exactly, types included (`True` is not 1). `reason` is prose and no evidence."""
+    return _canonical({**answer, "reason": None}) == _canonical({**expected, "reason": None})
+
+
+def _expected_parts(expected):
+    """(kept length, torn) of a complete `ledger_state` answer that reports a fragment."""
+    try:
+        file, committed, pending, torn = (expected[k] for k in ("file", "committed", "pending", "torn"))
+        parts = (file, committed, pending, torn)
+        ok = (set(expected) == set(_ledger_answer(None, None, {})) and expected["state"] == "torn"
+              and torn["kind"] == "fragment" and all(type(part["length"]) is int and part["length"] >= 0
+                                                     and _SHA256.fullmatch(part["sha256"]) for part in parts)
+              and file["length"] == sum(part["length"] for part in parts[1:]) and torn["length"] > 0)
+    except (KeyError, TypeError, AttributeError):
+        ok = False
+    if not ok:
+        raise Held("expected is not a complete ledger answer that reports a torn fragment")
+    return committed["length"] + pending["length"], torn
+
+
+def _check_index(bundle):
+    try:
+        _refuse_merge(bundle)
+    except ValueError:
+        raise Held("a merge is in progress, or git cannot read the index") from None
+    ledger = memory.MEMORY_FILE
+    if _index_entry(bundle, ledger) != _tree_entry(bundle, head(bundle), ledger):
+        raise Held("the ledger has a staged change")
+    if stale_index(bundle):
+        raise Held("the index is older than the last publication; recover that first")
+
+
+def _salvage(bundle, expected, begun):
+    kept, torn = _expected_parts(expected)
+    _check_index(bundle)
+    answer = _ledger_answer(*_read_ledger(bundle))
+    path, log = (regular_path(bundle, bundle.root / rel) for rel in (memory.MEMORY_FILE, LOG))
+    live = path.read_bytes() if path.exists() else b""
+    saved = log.read_bytes() if log.exists() else None
+    prefix = (kept, digest(live[:kept]))
+
+    def fragments(data):
+        """What the log's verified records say was cut at this very place."""
+        found = map(salvage_record, (data or b"").split(b"\n"))
+        return [r[1] for r in found if r and r[0] == prefix]
+
+    if _same_ledger(answer, expected) and _extent(live) == expected["file"]:
+        replayed, fragment = False, live[kept:]
+        problem = fragment_problem(fragment)
+        if problem:
+            raise Held(problem)
+    else:
+        # Cut by an earlier call whose answer was lost? The record must give back expected's bytes.
+        replayed = True
+        fragment = next((f for f in fragments(saved) if _extent(live + f) == expected["file"]
+                         and {**_extent(f), "kind": "fragment"} == torn), None)
+        if fragment is None or not _same_ledger(
+                answer, {**expected, "state": "valid", "torn": None, "file": _extent(live)}):
+            raise Held("HEAD or the ledger is not what expected says")
+    if saved is None and blob(bundle, expected["head"], LOG) is not None:
+        raise Held("log.md is missing")
+
+    begun.append(True)
+    if fragment not in fragments(saved):
+        # At the end: a refresh after a publication keeps what follows the published text.
+        gap = b"\n" if saved and not saved.endswith(b"\n") else b""
+        added = gap + salvage_line(utc_now(), prefix, fragment) + b"\n"
+        # An editor that saves between the read above and this replace loses that save.
+        p._atomic_write(log, (saved or b"") + added)
+    # Also for a record found there: the call that wrote it may have died before this.
+    _sync(log)
+    _sync(bundle.root)
+    if fragment not in fragments(log.read_bytes()):
+        raise Held("log.md changed while the fragment was saved")
+    if not replayed:
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        with os.fdopen(fd, "r+b") as fh:
+            _check_index(bundle)
+            again = _ledger_answer(*_read_ledger(bundle))
+            here = os.fstat(fd)
+            # Compared through the descriptor that is cut, and last.
+            if not (stat.S_ISREG(here.st_mode) and os.path.samestat(here, path.lstat())
+                    and _same_ledger(again, expected) and fh.read() == live):
+                raise Held("HEAD, the index or the ledger changed before the cut")
+            fh.truncate(kept)
+    _sync(path)
+    after = _ledger_answer(*_read_ledger(bundle))
+    if not _same_ledger(after, {**expected, "state": "valid", "torn": None,
+                                "file": {"length": kept, "sha256": prefix[1]}}):
+        raise Held("HEAD or the ledger changed after the cut")
+    return {"version": 1, "effect": "salvaged", "replayed": replayed, "reason": None,
+            "fragment": _extent(fragment), "ledger": after}
+
+
+def salvage(bundle, expected):
+    """Move a torn last fragment of `meta/memory.jsonl` into `log.md`, so that memory can be written
+    again. `expected` is the complete `ledger_state` answer that reported it (`torn`, kind
+    `fragment`); HEAD, the index and every ledger byte must still be exactly that.
+
+    First one dated line at the end of `log.md` holds the fragment, reversibly escaped, and is
+    synced with its directory; only then is the ledger cut back to its last line end. No commit,
+    ref or index entry changes: the next memory commit takes the line along (`only_salvaged`).
+    Never raises. `refused`: this call changed neither file. `uncertain`: it failed after it began;
+    the fragment is still in the ledger, in the log or in both, and the same call may be repeated.
+    No answer quotes the bundle."""
+    begun = []
+    try:
+        with p.review_lock(bundle, direct=True, wait=False):
+            return _salvage(bundle, expected, begun)
+    except Held as exc:
+        reason = str(exc)
+    except Exception as exc:        # its text may quote the bundle
+        reason = ("a writer, or a git child that outlived one, still holds the review lock"
+                  if isinstance(exc, BlockingIOError) and not begun
+                  else f"could not finish ({type(exc).__name__})")
+    code, effect, way_out = (
+        ("E_MEMORY_UNCERTAIN", "uncertain", "repeat with the same expected; if that is refused, read "
+                                            "the ledger state again")
+        if begun else ("E_LEDGER_SALVAGE", "refused", "read the ledger state again; what is still torn "
+                                                      "and refused is the owner's to settle"))
+    return {"version": 1, "error": code, "effect": effect, "replayed": False, "reason": reason,
+            "fragment": None, "ledger": None, "way_out": way_out}
 
 
 def operation_status(bundle, operation_id, request):

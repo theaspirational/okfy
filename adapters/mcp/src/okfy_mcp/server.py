@@ -602,8 +602,17 @@ def build_server(path: Path, journal: Path | None = None,
             content. Read-only. Returns what `okfy.publication.ledger_state` returns."""
             return handlers.safe_call(publication.ledger_state, target.bundle)
 
+        def okfy_publication_salvage(expected: dict) -> dict:
+            """For the host, not for a model. Move the torn last fragment of the memory
+            ledger into log.md, then cut it off. `expected` is the unchanged answer of
+            okfy_publication_ledger that reported it (state torn, kind fragment); anything
+            else is refused and nothing is written. Safe to repeat with the same `expected`.
+            Returns what `okfy.publication.salvage` returns."""
+            return handlers.safe_call(publication.salvage, target.bundle, expected)
+
         mutation_tool()(okfy_publication_recover)
         mutation_tool()(okfy_publication_ledger)
+        mutation_tool()(okfy_publication_salvage)
 
     return mcp
 

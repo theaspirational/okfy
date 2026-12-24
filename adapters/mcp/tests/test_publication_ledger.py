@@ -785,5 +785,359 @@ class OwnerDecisions(SalvageFixture):
         proposals.refine(self.bundle, "notes/a", text + "More.\n")
 
 
+# A process killed after it wrote only `argv[3]` bytes of one ledger append, by `module`'s os.write.
+CUT = """
+import json, os, signal, sys
+from okfy import memory, proposals, publication
+from okfy.bundle import Bundle
+bundle, verb, size, arg = Bundle(sys.argv[1]), sys.argv[2], int(sys.argv[3]), json.load(sys.stdin)
+real = os.write
+def cut(fd, data):
+    if os.path.basename(os.readlink(f"/proc/self/fd/{fd}")) != "memory.jsonl":
+        return real(fd, data)
+    if size:
+        real(fd, bytes(data)[:size])
+    os.kill(os.getpid(), signal.SIGKILL)
+os.write = cut
+if verb == "reconcile":
+    publication.reconcile(bundle, arg)
+elif verb == "write":
+    proposals.write_direct(bundle, "notes/a", actor="fixture/1", text="Lost.", expect_sha256=arg)
+elif verb == "accept":
+    proposals.accept(bundle, arg)
+else:
+    proposals.reject(bundle, arg, "lost secret text")
+"""
+
+
+class Reconcile(SalvageFixture):
+    RECONCILE = "okfy_publication_reconcile"
+    ANSWER = {"version", "effect", "replayed", "reason", "completed", "fragment", "ledger", "interrupted"}
+    CLEAN = {"command": None, "missing_proposals": []}
+
+    def filed(self, word, target="charter"):
+        """A proposal that HEAD has, file and row; returns its path."""
+        seen = set((self.root / "proposals").glob("*.md"))
+        proposals.propose(self.bundle, {**evolution.minimal_metadata(target, word), "title": word},
+                          f"{word} secret text.", target, "update", f"{word} secret note", actor=ACTOR)
+        path, = set((self.root / "proposals").glob("*.md")) - seen
+        self.git("add", "proposals", LEDGER)
+        self.git("commit", "-qm", "owner files")
+        return path.relative_to(self.root).as_posix()
+
+    def killed(self, verb, size, arg):
+        died = subprocess.run([sys.executable, "-c", CUT, str(self.root), verb, str(size)],
+                              input=json.dumps(arg), text=True, capture_output=True)
+        self.assertEqual(died.returncode, -signal.SIGKILL, died.stderr)
+
+    def reconcile(self, expected):
+        self.look()
+        out = self.server.call(self.RECONCILE, expected=expected)
+        self.assertEqual(set(out) - {"error", "way_out"}, self.ANSWER)
+        for word in ("secret text", "secret note", ACTOR, "ghp_", "Lost"):
+            self.assertNotIn(word, json.dumps(out))
+        return out
+
+    def refused_by(self, expected, reason=""):
+        before = self.snapshot(), self.git("for-each-ref")
+        out = self.reconcile(expected)
+        self.assertEqual((out["effect"], out["error"]), ("refused", "E_LEDGER_RECONCILE"), out)
+        self.assertIn(reason, out["reason"])
+        self.assertEqual([out[k] for k in ("completed", "fragment", "ledger", "interrupted")], [None] * 4)
+        self.assertEqual((self.snapshot(), self.git("for-each-ref")), before)
+
+    def completed(self, expected, size, replayed=False):
+        """Completes from HEAD, and changes only the ledger."""
+        def rest():
+            return {k: v for k, v in self.snapshot().items()
+                    if not k.endswith("memory.jsonl") and v[1] is not None}
+        before = rest(), self.git("for-each-ref"), self.git("ls-files", "-s")
+        out = self.reconcile(expected)
+        self.assertEqual((out["effect"], out["replayed"], out["reason"]), ("completed", replayed, None), out)
+        base = self.committed()
+        self.assertEqual((out["completed"], out["fragment"]), (extent(base[size:]), None))
+        self.assertEqual(self.ledger.read_bytes(), base)
+        self.assertEqual(out["ledger"], self.expect("valid", pending={**extent(b""), "rows": 0}))
+        self.assertEqual((rest(), self.git("for-each-ref"), self.git("ls-files", "-s")), before)
+        return out
+
+    def test_only_on_the_private_connection(self):
+        with Server(self.base, private=False) as plain:
+            self.assertNotIn(self.RECONCILE, {t["name"] for t in plain.ask("tools/list")["tools"]})
+            self.assertTrue(plain.ask("tools/call", name=self.RECONCILE, arguments={"expected": {}})["isError"])
+
+    def test_short_ledger_is_completed_and_the_next_writes_work(self):
+        self.propose("First")
+        self.assertEqual(self.publish()["settlement"], "settled")
+        base, (draft, page) = self.committed(), (self.root / "notes/draft.md", self.root / "charter.md")
+        draft.write_text("My draft.")
+        page.write_text(page.read_text() + "Owner edit.")
+        self.log.write_bytes(self.log.read_bytes() + b"- my own line\n")
+        last = base[:-1].rfind(b"\n") + 1
+        for size in (0, 1, 40, last - 1, last, last + 30, len(base) - 1):
+            with self.subTest(size=size):
+                self.ledger.write_bytes(base[:size])
+                expected = self.expect("changed", file=extent(base[:size]))
+                self.assertEqual(self.completed(expected, size)["interrupted"], self.CLEAN)
+                self.completed(expected, size, replayed=True)       # the answer was lost
+        self.assertEqual(self.records(), [])
+        self.assertTrue(self.log.read_bytes().endswith(b"- my own line\n"))
+        self.log.write_bytes(self.git("show", "HEAD:log.md"))
+        self.assertEqual(self.publish("Again.")["settlement"], "settled")
+        self.write("In place.")
+        self.assertTrue(self.committed().startswith(base))
+        self.assertEqual((draft.read_text(), page.read_text().endswith("Owner edit.")), ("My draft.", True))
+
+    def test_killed_while_completing(self):
+        base = self.committed()
+        for size, step in ((0, 0), (30, 0), (30, 25), (30, len(base) - 31), (30, len(base) - 30)):
+            with self.subTest(size=size, step=step):
+                self.ledger.write_bytes(base[:size])
+                expected = self.look()
+                self.killed("reconcile", step, expected)
+                self.assertEqual(self.ledger.read_bytes(), base[:size + step])
+                self.completed(expected, size, replayed=size + step == len(base))
+                # Or with a new look at what the killed call left.
+                if size + step < len(base):
+                    self.ledger.write_bytes(base[:size + step])
+                    self.completed(self.look(), size + step)
+
+    def test_not_only_short_is_refused(self):
+        self.propose("First")
+        self.write("Second.")
+        base = self.committed()
+        for live in (base[:40] + b"x", base[1:50], base[:40] + b"\n", b"\0" * 40, base[:-1] + b" ",
+                     base.replace(b"fixture/1", b"fixture/2"), base[:60].replace(b"a", b"b"),
+                     base[: base.index(b"\n")] + b"\r\n", base[:40] + b"\0" * (len(base) - 40)):
+            with self.subTest(live=live[-20:]):
+                self.ledger.write_bytes(live)
+                self.refused_by(self.look())
+        self.ledger.unlink()
+        self.refused_by(self.look(), "missing")
+        self.ledger.symlink_to(self.base / "elsewhere")
+        self.assertEqual(self.server.call(self.RECONCILE, expected=self.server.call(TOOL))["effect"], "refused")
+        self.ledger.unlink()
+        self.ledger.write_bytes(base[:40])
+        good = self.look()
+        for bad in ({}, [], {"state": "changed"}, {**good, "head": "0" * 40}, {**good, "version": True},
+                    {**good, "extra": 1}, {**good, "file": extent(b"x" * 39)}, {**good, "file": None},
+                    {**good, "file": extent(base[:41])}, {**good, "file": extent(base)},
+                    {**good, "file": {**good["file"], "length": 40.0}}, {**good, "committed": extent(base[:41])},
+                    {**good, "state": "valid"}, {**good, "state": "unknown"}, {**good, "state": "torn"},
+                    {**good, "pending": {**extent(b""), "rows": 0}}):
+            with self.subTest(bad=bad):
+                if isinstance(bad, dict):
+                    self.refused_by(bad)
+                else:
+                    self.assertEqual(publication.reconcile(self.bundle, bad)["effect"], "refused")
+        with proposals.review_lock(self.bundle, direct=True):
+            before = self.snapshot()
+            self.assertEqual(self.server.call(self.RECONCILE, expected=good)["effect"], "refused")
+            self.assertEqual(self.snapshot(), before)
+        self.git("commit", "-q", "--allow-empty", "-m", "moved")
+        self.refused_by(good)
+        self.git("add", LEDGER)
+        self.refused_by(self.look(), "staged")
+        self.git("reset", "-q")
+        (self.root / ".git/MERGE_HEAD").write_bytes(self.git("rev-parse", "HEAD"))
+        self.refused_by(self.look(), "merge")
+        (self.root / ".git/MERGE_HEAD").unlink()
+        self.completed(self.look(), 40)
+
+    def test_a_race_before_or_during_the_append(self):
+        base, real = self.committed(), publication._check_settled
+
+        def racing(change):
+            calls = []
+
+            def check(bundle):
+                real(bundle)
+                calls.append(1)
+                if len(calls) == 2:         # the look right before the append
+                    change()
+            self.ledger.write_bytes(base[:40])
+            expected = self.look()
+            with mock.patch.object(publication, "_check_settled", check):
+                return publication.reconcile(self.bundle, expected)
+
+        def append():
+            with open(self.ledger, "ab") as fh:
+                fh.write(b"mine")
+
+        def swap():
+            other = self.root / "other"
+            other.write_bytes(base[:40])
+            other.replace(self.ledger)
+        for change, left in ((append, base[:40] + b"mine"), (swap, base[:40]), (self.ledger.unlink, None),
+                             (lambda: self.git("commit", "-q", "--allow-empty", "-m", "x"), base[:40])):
+            out = racing(change)
+            self.assertEqual(out["effect"], "refused", out)
+            self.assertEqual(self.ledger.read_bytes() if self.ledger.exists() else None, left)
+        # After that look: HEAD moves, or somebody appends. Nothing is lost, and it is no success.
+        write = os.write
+
+        def late(change):
+            def second(fd, data):
+                change()
+                return write(fd, data)
+            self.ledger.write_bytes(base[:40])
+            expected = self.look()
+            with mock.patch.object(publication.os, "write", second):
+                return publication.reconcile(self.bundle, expected)
+        self.assertEqual(late(lambda: self.git("commit", "-q", "--allow-empty", "-m", "y"))["effect"], "uncertain")
+        self.assertEqual(self.ledger.read_bytes(), base)
+        self.assertEqual(late(append)["effect"], "uncertain")
+        self.assertEqual(self.ledger.read_bytes(), base[:40] + b"mine" + base[40:])
+
+    def test_waits_for_host_recovery(self):
+        """A publication stopped before its files, at three points; then only the ledger is left."""
+        for point in ("nothing moved", "index reset by hand", "log only", "all but the ledger"):
+            with self.subTest(point=point):
+                row = self.propose("Row" + point[:3])
+                page = self.root / "notes/a.md"
+                live = {path: path.read_bytes() for path in (self.log, self.ledger, page)}
+                self.assertEqual(self.publish(f"Text {point}.")["settlement"], "settled")
+                intent = {**self.intent, "phase": "intent", "outcome": "unknown"}
+                after = {path: path.read_bytes() for path in live}
+                for path, data in live.items():
+                    path.write_bytes(data)
+                if point == "nothing moved":
+                    self.git("read-tree", "HEAD~")
+                elif point != "index reset by hand":
+                    page.write_bytes(after[page])
+                    if point == "all but the ledger":
+                        self.log.write_bytes(after[self.log])
+                size = len(live[self.ledger])
+                if point == "nothing moved":
+                    self.refused_by(self.look(), "staged change")
+                elif point != "all but the ledger":
+                    self.refused_by(self.look(), "recover that first")
+                else:               # the one step left is the same one `recover` would do
+                    self.completed(self.look(), size)
+                out = self.server.call("okfy_publication_recover", intent=intent)
+                self.assertEqual((out["outcome"], out["settlement"]), ("published", "settled"), out)
+                self.assertEqual({path: path.read_bytes() for path in live}, after)
+                self.assertIn(row, self.committed())
+                # Settled, and cut short later: `recover` only reports that, `reconcile` completes it.
+                self.ledger.write_bytes(self.committed()[:50])
+                out = self.server.call("okfy_publication_recover", intent=out["intent"])
+                self.assertEqual((out["settlement"], out["files"][LEDGER]), ("diverged", "diverged"))
+                self.completed(self.look(), 50)
+                self.assertEqual(self.server.call("okfy_publication_recover", intent=out["intent"])["settlement"],
+                                 "settled")
+
+    def test_mixed_or_unreadable_epoch(self):
+        self.assertEqual(self.publish()["settlement"], "settled")
+        epoch = self.git("rev-parse", "refs/okfy/epoch").decode().strip()
+        wrong = subprocess.run(["git", "-C", str(self.root), "hash-object", "-w", "--stdin"], input=b"{}",
+                               check=True, capture_output=True).stdout.decode().strip()
+        self.ledger.write_bytes(self.committed()[:40])
+        self.git("update-ref", "refs/okfy/epoch", wrong)
+        self.refused_by(self.look(), "epoch")
+        self.git("update-ref", "refs/okfy/epoch", epoch)
+        self.completed(self.look(), 40)
+        self.git("reset", "-q", "--hard", "HEAD~")
+        self.ledger.write_bytes(self.committed()[:40])
+        self.refused_by(self.look(), "mixed refs")
+
+    def test_a_decision_killed_in_its_row_is_named_and_not_credited(self):
+        for verb in ("reject", "accept"):
+            for size in (0, 1, 60, 200):
+                with self.subTest(verb=verb, size=size):
+                    path = self.filed(f"{verb}{size}")
+                    gone = {"path": path, "decision": "not-recorded"}
+                    head, base = self.git("rev-parse", "HEAD"), self.committed()
+                    self.killed(verb, size, path.removesuffix(".md"))
+                    self.assertFalse((self.root / path).exists())
+                    torn = self.ledger.read_bytes()[len(base):]
+                    self.assertEqual(len(torn), size)
+                    expected = self.look()
+                    out = self.reconcile(expected)
+                    self.assertEqual(out["effect"], "salvaged" if size else "unchanged", out)
+                    self.assertEqual(out["fragment"], extent(torn) if size else None)
+                    self.assertEqual(out["interrupted"], {"command": "not-recorded" if size else None,
+                                                          "missing_proposals": [gone]})
+                    self.assertEqual(self.reconcile(expected), {**out, "replayed": size > 0})
+                    if size:
+                        self.assertEqual(unquote_to_bytes(self.records()[-1].split(b"`")[1]), torn)
+                    self.assertFalse((self.root / path).exists())
+                    self.assertEqual((self.ledger.read_bytes(), self.git("rev-parse", "HEAD")), (base, head))
+                    # The accepted page is the owner's to look at; an independent page goes on.
+                    self.git("checkout", "-q", "--", "charter.md")
+                    self.assertEqual(self.publish(f"After {verb} {size}.")["settlement"], "settled")
+                    self.assertNotIn(b'"event": "' + verb.encode() + b'", "proposal": "' + path[:-3].encode(),
+                                     self.committed())
+                    with self.assertRaises((KeyError, ValueError)):     # repeating it cannot work
+                        proposals.reject(self.bundle, path.removesuffix(".md"), "no")
+                    self.git("restore", "--source=HEAD", "--", path)    # the owner's own act
+                    if verb == "reject":
+                        proposals.reject(self.bundle, path.removesuffix(".md"), "no")
+                    else:
+                        proposals.accept(self.bundle, path.removesuffix(".md"))
+                    self.assertEqual(self.reconcile(self.look())["interrupted"], self.CLEAN)
+
+    def test_a_proposal_that_was_never_committed_cannot_be_named(self):
+        """The documented limit: HEAD does not have it, so only its pending `propose` row is left."""
+        for verb, staged in (("reject", False), ("accept", False), ("reject", True)):
+            with self.subTest(verb=verb, staged=staged):
+                row = self.propose(f"New{verb}{staged}")
+                cid = json.loads(row)["proposal"]
+                if staged:
+                    self.git("add", f"{cid}.md")
+                self.killed(verb, 60, cid)
+                self.assertFalse((self.root / f"{cid}.md").exists())
+                out = self.reconcile(self.look())
+                self.assertEqual((out["effect"], out["interrupted"]),
+                                 ("salvaged", {"command": "not-recorded", "missing_proposals": []}))
+                self.assertTrue(self.ledger.read_bytes().endswith(row))
+                decide = proposals.reject if verb == "reject" else proposals.accept
+                with self.assertRaises((KeyError, ValueError)):     # repeating the decision cannot work
+                    decide(self.bundle, cid)
+                self.git("reset", "-q")
+                self.git("checkout", "-q", "--", "charter.md")
+                self.assertEqual(self.publish(f"After {verb} {staged}.")["settlement"], "settled")
+
+    def test_a_direct_write_killed_in_its_receipt(self):
+        base, page = self.committed(), self.root / "notes/a.md"
+        self.killed("write", 200, evolution.digest(page.read_bytes()))
+        dirty = page.read_bytes()
+        self.assertIn(b"Lost.", dirty)
+        out = self.reconcile(self.look())
+        self.assertEqual((out["effect"], out["interrupted"]),
+                         ("salvaged", {"command": "not-recorded", "missing_proposals": []}))
+        self.assertEqual((self.ledger.read_bytes(), page.read_bytes()), (base, dirty))
+        self.assertEqual(self.publish("Over it.")["effect"], "uncertain")   # the page is still unsettled
+        self.git("checkout", "-q", "--", "notes/a.md")
+        self.assertEqual(self.publish("After it.")["settlement"], "settled")
+
+    def test_missing_proposals_of_a_short_ledger(self):
+        kept, lost, old = self.filed("Kept"), self.filed("Lost1", "notes/a"), self.filed("Old")
+        (self.root / lost).unlink()
+        base = self.committed()
+        self.ledger.write_bytes(base[:-20])
+        out = self.completed(self.look(), len(base) - 20)
+        self.assertEqual(out["interrupted"], {"command": None, "missing_proposals": [
+            {"path": lost, "decision": "not-recorded"}]})
+        # A superseded one is missing too, but its row is there, pending.
+        proposals.propose(self.bundle, evolution.minimal_metadata("charter", "Newer"), "Newer secret text.",
+                          "charter", "update", "n", actor=ACTOR, supersedes=old.removesuffix(".md"))
+        out = self.reconcile(self.look())
+        self.assertEqual(out["effect"], "unchanged")
+        self.assertEqual(out["interrupted"]["missing_proposals"], sorted(
+            [{"path": lost, "decision": "not-recorded"}, {"path": old, "decision": "recorded"}],
+            key=lambda one: one["path"]))
+        self.assertTrue((self.root / kept).exists())
+        self.assertFalse((self.root / lost).exists())
+
+    def test_what_salvage_refuses_is_refused(self):
+        base, row, key = self.committed(), self.propose("First"), b"ghp_" + b"A1b2" * 9
+        for tail, reason in ((row[:-1], "torn fragment"), (b"{}", "torn fragment"),
+                             (row[:-1] + b"\0", "whole JSON value"),
+                             (b'{"note": "' + key, "secret-shaped value (rule github-token)")):
+            with self.subTest(tail=tail[-12:]):
+                self.ledger.write_bytes(base + row + tail)
+                self.refused_by(self.look(), reason)
+
+
 if __name__ == "__main__":
     unittest.main()

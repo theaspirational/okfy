@@ -38,7 +38,7 @@ from typing import Protocol
 
 from okfy import memory, proposals as p
 from okfy.actor import utc_now
-from okfy.bundle import Bundle
+from okfy.bundle import PROPOSAL_DIR, Bundle
 from okfy.evolution import (Operation, _rows, blob, digest, fragment_problem, git, head, pending_rows,
                             refuse, regular_path, salvage_line, salvage_record)
 from okfy.gitenv import run_git
@@ -302,10 +302,14 @@ def stale_index(bundle):
             bundle.root, "merge-base", "--is-ancestor", new, "HEAD", capture_output=True).returncode:
         return None
     main, versions = head(bundle), {"old": f"{new}^", "new": new}
-    changed = git(bundle, "diff", "--no-renames", "--name-only", "-z", f"{new}^", new)
-    stale = [rel for rel in map(os.fsdecode, changed.rstrip(b"\0").split(b"\0"))
+    stale = [rel for rel in _changed_paths(bundle, new)
              if _index_state(bundle, versions, rel, main) == "old"]
     return (last, stale) if stale else None
+
+
+def _changed_paths(bundle, new):
+    changed = git(bundle, "diff", "--no-renames", "--name-only", "-z", f"{new}^", new)
+    return [os.fsdecode(rel) for rel in changed.rstrip(b"\0").split(b"\0")]
 
 
 def _settlement(bundle, op, intent):
@@ -853,10 +857,16 @@ def salvage(bundle, expected):
     Never raises. `refused`: this call changed neither file. `uncertain`: it failed after it began;
     the fragment is still in the ledger, in the log or in both, and the same call may be repeated.
     No answer quotes the bundle."""
+    return _attempt(bundle, _salvage, expected, "E_LEDGER_SALVAGE", ("fragment", "ledger"))
+
+
+def _attempt(bundle, work, expected, code, empty):
+    """`work(bundle, expected, begun)` under the exclusive lock, or an answer that quotes nothing:
+    `refused` with `code` until `work` marks in `begun` that it starts to write, then `uncertain`."""
     begun = []
     try:
         with p.review_lock(bundle, direct=True, wait=False):
-            return _salvage(bundle, expected, begun)
+            return work(bundle, expected, begun)
     except Held as exc:
         reason = str(exc)
     except Exception as exc:        # its text may quote the bundle
@@ -866,10 +876,153 @@ def salvage(bundle, expected):
     code, effect, way_out = (
         ("E_MEMORY_UNCERTAIN", "uncertain", "repeat with the same expected; if that is refused, read "
                                             "the ledger state again")
-        if begun else ("E_LEDGER_SALVAGE", "refused", "read the ledger state again; what is still torn "
-                                                      "and refused is the owner's to settle"))
+        if begun else (code, "refused", "read the ledger state again; what is still torn "
+                                        "and refused is the owner's to settle"
+                       if code == "E_LEDGER_SALVAGE" else
+                       "recover an outstanding publication first, then read the ledger state again; "
+                       "what is refused after that is the owner's to settle"))
     return {"version": 1, "error": code, "effect": effect, "replayed": False, "reason": reason,
-            "fragment": None, "ledger": None, "way_out": way_out}
+            **dict.fromkeys(empty), "way_out": way_out}
+
+
+# --- reconcile ------------------------------------------------------------------------------------
+
+def _check_settled(bundle):
+    """Raise Held while a file is still as it was before the last publication: the short ledger is
+    then that publication's own mark that `recover` is due, and it goes last. An earlier publication
+    needs no look: the next one cannot start before the ledger is whole."""
+    tip = _ref(bundle, EPOCH)
+    if not tip.strip("0"):
+        return
+    last = _read_epoch(bundle, tip)
+    if last["outcome"] != "published":
+        return
+    main, new = head(bundle), last["commit"]
+    if new not in git(bundle, "rev-list", "--first-parent", main).decode("ascii").split():
+        raise Held("mixed refs: the epoch names a commit the branch's first-parent history lacks")
+    for rel in _changed_paths(bundle, new):
+        if rel == memory.MEMORY_FILE:
+            continue
+        path = regular_path(bundle, bundle.root / rel)
+        live = path.read_bytes() if path.exists() else None
+        was, target = blob(bundle, f"{new}^", rel), blob(bundle, main, rel)
+        if rel == LOG:              # may have later lines, before and after the refresh
+            due = not (live or b"").startswith(target or b"") and (live or b"").startswith(was or b"")
+        else:
+            due = live == was and target == blob(bundle, new, rel)
+        if due:
+            raise Held("a file is older than the last publication; recover that first")
+
+
+def _complete(bundle, expected, begun):
+    """Give a ledger that is only a first part of HEAD's version the rest of it."""
+    _check_index(bundle)
+    _check_settled(bundle)
+    main = _read_ledger(bundle)[2].get("head")
+    if main is None:
+        raise Held("the ledger could not be compared with HEAD")
+    path, data = bundle.root / memory.MEMORY_FILE, blob(bundle, main, memory.MEMORY_FILE) or b""
+    if not path.exists():
+        raise Held("the ledger is missing, not short")
+    live = path.read_bytes()
+    try:
+        size = expected["file"]["length"]
+        ok = type(size) is int and 0 <= size < len(data)
+    except (KeyError, TypeError):
+        ok = False
+    # `live` may already be longer than `expected` says: an earlier call was cut off, or its answer was.
+    if not ok or not data.startswith(live) or len(live) < size or not _same_ledger(
+            _ledger_answer("changed", None, {"head": main, "file": _extent(live[:size]),
+                                             "committed": _extent(data)}), expected):
+        raise Held("HEAD or the ledger is not what expected says, or the ledger is not just a shorter "
+                   "first part of HEAD's version")
+    replayed = live == data
+    if not replayed:
+        # Appended through the descriptor that was compared: nobody else's bytes can be replaced.
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
+        with os.fdopen(fd, "r+b", buffering=0) as fh:
+            _check_index(bundle)
+            _check_settled(bundle)
+            here = os.fstat(fd)
+            if not (stat.S_ISREG(here.st_mode) and os.path.samestat(here, path.lstat())
+                    and head(bundle) == main and fh.read() == live):
+                raise Held("HEAD, the index or the ledger changed before the completion")
+            begun.append(True)
+            rest = memoryview(data)[len(live):]
+            while rest:
+                rest = rest[os.write(fd, rest):]
+    begun.append(True)
+    _sync(path)
+    after = _ledger_answer(*_read_ledger(bundle))
+    if not _same_ledger(after, {**expected, "state": "valid", "file": expected["committed"],
+                                "pending": {**_extent(b""), "rows": 0}}):
+        raise Held("HEAD or the ledger changed during the completion")
+    return replayed, _extent(data[size:]), after
+
+
+def _missing_proposals(bundle):
+    """HEAD's proposal files that the worktree lacks, each with what the ledger's last row about it
+    says. A review decision removes the file before it writes its row."""
+    names = git(bundle, "ls-tree", "-z", "--name-only", "HEAD", "--", f"{PROPOSAL_DIR}/").split(b"\0")
+    missing = [name for name in names if name.endswith(b".md")
+               and not os.path.lexists(os.path.join(os.fsencode(bundle.root), name))]
+    if not missing:
+        return []
+    try:
+        rows = _rows((bundle.root / memory.MEMORY_FILE).read_bytes())
+        last = {row["proposal"]: row["event"] for row in rows if isinstance(row["proposal"], str)}
+    except FileNotFoundError:
+        last = {}
+    except ValueError:
+        last = None
+    out = []
+    for name in missing:
+        path = name.decode("utf-8", "backslashreplace")
+        out.append({"path": path, "decision": "unknown" if last is None else "not-recorded"
+                    if last.get(path.removesuffix(".md"), "propose") == "propose" else "recorded"})
+    return out
+
+
+def _reconcile(bundle, expected, begun):
+    state = expected.get("state") if isinstance(expected, dict) else None
+    effect, replayed, completed, fragment = "unchanged", False, None, None
+    if state == "torn":
+        out = _salvage(bundle, expected, begun)
+        effect, replayed, fragment, after = (out[k] for k in ("effect", "replayed", "fragment", "ledger"))
+    elif state == "changed":
+        replayed, completed, after = _complete(bundle, expected, begun)
+        effect = "completed"
+    elif state == "valid":
+        after = _ledger_answer(*_read_ledger(bundle))
+        if not _same_ledger(after, expected):
+            raise Held("HEAD or the ledger is not what expected says")
+    else:
+        raise Held("expected is not a ledger answer that can be reconciled")
+    return {"version": 1, "effect": effect, "replayed": replayed, "reason": None,
+            "completed": completed, "fragment": fragment, "ledger": after,
+            "interrupted": {"command": "not-recorded" if fragment else None,
+                            "missing_proposals": _missing_proposals(bundle)}}
+
+
+def reconcile(bundle, expected):
+    """Make the end of `meta/memory.jsonl` usable again after an interruption, and say what was not
+    recorded. `expected` is the complete `ledger_state` answer; call `recover` with an outstanding
+    intent before asking for it.
+
+    `changed`, because the file is only a shorter first part of HEAD's version: the missing bytes
+    are appended from that same HEAD (`completed`). Nothing goes to `log.md`; nothing was lost.
+    `torn` with a fragment: exactly `salvage` (`salvaged`). `valid`: nothing is written
+    (`unchanged`). Anything else is `refused`, as is a file that is missing or altered, a staged
+    ledger, a merge, and a last publication whose files or index are still the old ones.
+
+    `interrupted.command` is `not-recorded` when a fragment was cut: some command died while it
+    wrote its row, and no part of it counts as done. `interrupted.missing_proposals` names proposal
+    files that HEAD has and the worktree lacks, with `decision` `not-recorded`, `recorded` (the
+    ledger has the row that retired it) or `unknown`. They are not restored, and a decision about one
+    cannot simply be repeated: its file is gone. A proposal HEAD never had is not named.
+    Never raises, may be repeated with the same `expected`, and quotes no content."""
+    return _attempt(bundle, _reconcile, expected, "E_LEDGER_RECONCILE",
+                    ("completed", "fragment", "ledger", "interrupted"))
 
 
 def operation_status(bundle, operation_id, request):

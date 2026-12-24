@@ -610,9 +610,19 @@ def build_server(path: Path, journal: Path | None = None,
             Returns what `okfy.publication.salvage` returns."""
             return handlers.safe_call(publication.salvage, target.bundle, expected)
 
+        def okfy_publication_reconcile(expected: dict) -> dict:
+            """For the host, not for a model. After an interruption, once no publication is
+            outstanding: complete a memory ledger that is only a shorter first part of
+            HEAD's version, or salvage its torn last fragment, and name what was not
+            recorded. `expected` is the unchanged answer of okfy_publication_ledger. Safe
+            to repeat with the same `expected`; restores no proposal, returns no content.
+            Returns what `okfy.publication.reconcile` returns."""
+            return handlers.safe_call(publication.reconcile, target.bundle, expected)
+
         mutation_tool()(okfy_publication_recover)
         mutation_tool()(okfy_publication_ledger)
         mutation_tool()(okfy_publication_salvage)
+        mutation_tool()(okfy_publication_reconcile)
 
     return mcp
 

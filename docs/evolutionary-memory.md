@@ -395,6 +395,77 @@ change anything, also between the two steps above. Salvage the fragment, or have
 uncommitted row, and repeat the decision. A readable row that lacks only its LF stops none of them, nor
 does an unreadable row that HEAD already has.
 
+<a id="reconciling-after-an-interruption"></a>**Reconciling after an interruption.** `publication.reconcile(bundle, expected)` is the one call for a
+host that starts again after a crash. It handles both ways in which an interruption leaves the end of
+the ledger unusable, and says what was not recorded. `ledger_state`, `salvage` and `recover` answer
+exactly as before. The order is:
+
+1. `recover` with every stored intent that is still outstanding, until it answers something other than
+   `uncertain`; store the outcome. It alone moves pages, `log.md` and the index forward, and it needs
+   the intent. It does not complete a ledger that was cut short *after* the attempt was settled; it
+   reports that as `diverged`.
+2. `ledger_state`. `unknown` means ask again.
+3. `reconcile` with that complete answer, before anything new is filed or written: the id of a missing
+   proposal is free, and a new proposal may take it.
+
+Under the exclusive review lock, by the `state` of `expected`:
+
+| `state` | What happens | `effect` |
+|---|---|---|
+| `changed`, and the file is only a shorter first part of HEAD's version (also empty) | the missing bytes are appended from that same HEAD and synced. Every one of them is committed already, so nothing goes to `log.md` | `completed` |
+| `torn`, kind `fragment` | exactly `salvage`, whatever kind of command wrote the fragment | `salvaged` |
+| `valid` | nothing | `unchanged` |
+| anything else | nothing | `refused` (`E_LEDGER_RECONCILE`) |
+
+A `changed` ledger is refused when the file is missing or has one byte that HEAD's version has not at
+that place (that includes a proposal filed after the cut), when it has a staged change, when HEAD is
+not the one in `expected`, during a merge, and while a page, `log.md` or an index entry is still as it
+was before the last publication, or the epoch cannot be read or names a commit off the branch's
+first-parent history. So a host that skipped step 1 is sent back to it. If the ledger is the *only*
+file the publication had not reached, completing it is the same last step `recover` would make, and
+`recover` then answers `settled`. An owner who put a page back to exactly its text from before the last
+publication is refused as well, and must commit or undo that first. Drafts and other edits do not count.
+
+HEAD, index, file and bytes are compared again right before the append, which goes through the compared
+file and replaces nothing. A plain editor or `git commit` in the moment after that gives `uncertain`,
+never a success.
+
+Every answer has these keys; it quotes no page, proposal or ledger text:
+
+| Key | Content |
+|---|---|
+| `version`, `effect`, `replayed`, `reason` | `1`; as above, or `uncertain` (`E_MEMORY_UNCERTAIN`: it failed after it began); whether an earlier call had already done it; a text for a person, `null` on success |
+| `completed` | `{length, sha256}` of the bytes put back from HEAD, else `null` |
+| `fragment` | `{length, sha256}` of the bytes moved to `log.md`, else `null` |
+| `ledger` | the new `ledger_state`, `null` when `refused` or `uncertain` |
+| `interrupted` | `{command, missing_proposals}`, `null` when `refused` or `uncertain` |
+
+`refused` and `uncertain` add `error` and `way_out`. The same `expected` may be sent again after a lost
+answer or a crash, also one in the middle of the append.
+
+`interrupted.command` is `not-recorded` when a fragment was cut: a command died while it wrote its row.
+Do not count it as done, whatever its fragment says. `null` means only that the ledger has no trace of one.
+`interrupted.missing_proposals` lists `{path, decision}` for each proposal file that HEAD has and the
+worktree lacks. A review decision removes the file before it writes its row, so `decision` is `not-recorded`
+when the ledger has no row that retires the proposal. Repeating the command alone cannot work then, because
+its proposal file is gone: the owner first looks at the file in HEAD (`git show HEAD:<path>`), restores it if it
+is still wanted, and then decides anew.
+`recorded` means there is such a row (for example a pending `superseded`), and `unknown` that the ledger has
+an unreadable row. A file somebody deleted by hand looks the same. OKFy restores none of them; the owner can,
+with `git restore --source=HEAD -- <path>`, unless a new proposal has taken that path meanwhile.
+
+*Limit: proposals that were never committed.* Filing does not commit the file, so HEAD may not have it, and
+then an interrupted decision that removed it leaves nothing to name or restore: `missing_proposals` does not
+list it, and an empty list does not prove that no proposal is missing. The ledger still has its `propose` row,
+with hashes but not the text, and no row that retires it; `okfy review list` no longer shows it. Its text exists
+only where the proposer or a backup kept it, and must be filed again from there. After an interrupted accept,
+the changed target page may still hold it. A file that was only staged is not listed either. Commit
+`proposals/` before a review if this matters.
+
+An interrupted accept or direct write can also leave its page changed without
+a commit. This call neither touches nor names that page; `git status` shows it, and direct writes to it stay
+`uncertain` until the owner settles it. Other pages can be written.
+
 **What a refresh touches.** A page or index entry moves only if it is exactly the old version;
 the new version is left as it is. Anything else is a draft or a staged edit: it is kept and
 reported as `diverged`. `superseded` means a later commit changed that page. `lost`, for

@@ -98,6 +98,11 @@ CODES: dict[str, dict] = {
         "summary": "the end of meta/memory.jsonl was not moved into log.md; neither file was changed",
         "way_out": "read okfy.publication.ledger_state again and salvage only the torn fragment it reports; the owner settles anything else",
     },
+    "E_LEDGER_RECONCILE": {
+        "kind": "error",
+        "summary": "meta/memory.jsonl was neither completed from HEAD nor cut; no file was changed",
+        "way_out": "recover an outstanding publication first, then read okfy.publication.ledger_state again and reconcile with that answer; the owner settles anything still refused",
+    },
     "E_PUBLICATION_INTENT": {
         "kind": "error",
         "summary": "the host did not store the intent of a published memory write; no ref was touched",

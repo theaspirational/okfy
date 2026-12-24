@@ -43,6 +43,13 @@ secret-shaped fragments are refused unchanged. The next memory commit accepts an
 lines; any other uncommitted change of `log.md` still stops it. See
 [salvaging a torn fragment](docs/evolutionary-memory.md#salvaging-a-torn-fragment).
 
+`okfy_publication_reconcile(expected)`, there too, is the one call after an interruption, once `recover`
+has settled any outstanding attempt. A ledger that is only a shorter first part of HEAD's version gets the
+missing bytes back from that HEAD; a torn fragment is salvaged as above. The answer says that the interrupted
+command was not recorded and names the proposal files that HEAD has and the worktree lacks, without restoring
+them. The other tools and their answers are unchanged. See
+[reconciling after an interruption](docs/evolutionary-memory.md#reconciling-after-an-interruption).
+
 `review accept`, `review reject`, `dismiss` and `refine` now refuse with `E_MEMORY_LINE`, before they
 change anything, while the uncommitted part of `meta/memory.jsonl` holds an unreadable row. Before, they
 ended a torn row with their own and committed both. A whole last row that lacks only its line end is

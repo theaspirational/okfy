@@ -255,6 +255,13 @@ and never committed in place. An unusable value, or `--http`, refuses to start.
   Listed on this connection only; no record request. The answer is
   [`okfy.publication.salvage`](../../docs/evolutionary-memory.md#salvaging-a-torn-fragment).
   After a lost answer, repeat with the same `expected`.
+- `okfy_publication_reconcile(expected)` is for a host that starts again after an interruption. First
+  `okfy_publication_recover` every outstanding intent, then ask `okfy_publication_ledger`, then pass its
+  answer here, complete and unchanged. It completes a ledger that is only cut short from HEAD, or salvages
+  a torn fragment, and names what was not recorded, with the paths of proposal files that are missing from
+  the worktree. It restores none, so a decision about one cannot simply be repeated, and it cannot name a
+  proposal that was never committed. Listed on this connection only; no record request. The answer is
+  [`okfy.publication.reconcile`](../../docs/evolutionary-memory.md#reconciling-after-an-interruption).
 - Other calls are answered meanwhile.
 - After cancelling the tool call, or losing the connection, the outcome is **uncertain**: the
   publication may have happened, and neither a result nor the second request is promised. Call

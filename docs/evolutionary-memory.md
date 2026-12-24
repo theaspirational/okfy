@@ -272,6 +272,22 @@ A publication is refused, before the clone and again right before the refs, whil
 progress (unmerged entries or `MERGE_HEAD`): the index could not follow, and the merge commit
 would put the old pages back.
 
+<a id="unreadable-pending-ledger"></a>**Unreadable pending ledger.** With a `host`, a write or
+reorganize that stops before its intent because uncommitted rows of `meta/memory.jsonl` cannot be read
+(torn or complete) answers with its own code:
+`{error:"E_PUBLICATION_LEDGER_UNREADABLE", effect:"uncertain", operation_id, message, way_out}`.
+Match on `error`, never on the texts. This call called no `record`, moved no ref and wrote no file.
+`effect` stays `uncertain` because nobody can say what the unreadable bytes were. Read `ledger_state`
+next; `reconcile` below moves a torn fragment.
+
+The code is given only when nothing else is in the way. The answer stays `E_MEMORY_UNCERTAIN` when the
+unreadable bytes contain this `operation_id` or stand beside a readable row that is not a pending
+proposal, when a page of the operation or `log.md` differs from HEAD (except for salvage records), when
+the ledger lacks its committed rows, in the file or the index, when a publication is still to be
+settled, when the epoch is unreadable or mixed, and when the operation is committed but cannot be
+verified. A held review lock is waited for, as before. Everything from `record` on, and every answer
+without a `host`, is unchanged.
+
 **The host.** One object per attempt, for example:
 
 ```python

@@ -2529,6 +2529,9 @@ def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: st
             concept_id, base=expect_sha256, actor=actor, text=text, patch=hunks, note=note,
             evidence=evidence, write_origin=write_origin))
         if operation.result:
+            if host is not None:
+                from okfy import publication
+                publication.name_unreadable_ledger(operation)
             return operation.write_result(concept_id)
     elif policy is None:
         raise ValueError(

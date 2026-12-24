@@ -240,6 +240,10 @@ and never committed in place. An unusable value, or `--http`, refuses to start.
   Store the intent under its `attempt`, then answer with the same id and the result
   `{"stored": true}`. An error, any other result, no answer in 30 seconds or end of input stops
   the publication before any ref moves (`E_PUBLICATION_INTENT`).
+- `E_PUBLICATION_LEDGER_UNREADABLE` (`effect: "uncertain"`) from either tool means that it stopped before
+  that request, because uncommitted rows of `meta/memory.jsonl` cannot be read and nothing else was found
+  in the way. Call `okfy_publication_ledger` next. Every other unclear state is still `E_MEMORY_UNCERTAIN`;
+  see [the exact rule](../../docs/evolutionary-memory.md#unreadable-pending-ledger).
 - A second such request carries the outcome. Refusing it does not undo anything: the tool result
   says `recorded: false`, and its `intent` is the one to store.
 - Server request ids start at 0 and are independent of the client's ids.

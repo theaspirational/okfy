@@ -169,6 +169,10 @@ def _rows(data):
     return rows
 
 
+def only_proposals(rows):
+    return all(r["event"] in ("propose", "superseded") and "receipt" not in r for r in rows)
+
+
 def pending_rows(data):
     """(rows, None) when the uncommitted ledger bytes `data` are only what filing proposals
     appends, else (None, reason). The reason names no content."""
@@ -176,7 +180,7 @@ def pending_rows(data):
         rows = _rows(data)
     except ValueError:
         return None, "unsettled ledger: unreadable rows"
-    if any(r["event"] not in ("propose", "superseded") or "receipt" in r for r in rows):
+    if not only_proposals(rows):
         return None, "unsettled ledger: uncommitted mutation"
     return rows, None
 
@@ -300,6 +304,7 @@ class Operation:
         self.parent = head(bundle)
         self.prior = False
         self.result = {}
+        self.unreadable = None      # the pending ledger bytes, when they are why `result` is uncertain
         if not probe:
             return
         candidates = self.receipts(self.parent)
@@ -353,8 +358,13 @@ class Operation:
                     return "receipt row without a verifiable operation commit"
             except ValueError:
                 return "unsettled ledger: unreadable rows"
-            reason = pending_rows(live[len(baseline):])[1]
+            pending = live[len(baseline):]
+            reason = pending_rows(pending)[1]
             if reason:
+                try:
+                    _rows(pending)
+                except ValueError:
+                    self.unreadable = pending
                 return reason
         return None
 
@@ -581,6 +591,9 @@ def reorganize(bundle, *, action, source, destination, bases, actor, operation_i
             action=action, source=source, destination=destination, bases=bases,
             extract=extract, actor=actor))
         if op.result:
+            if host is not None:
+                from okfy import publication
+                publication.name_unreadable_ledger(op)
             return op.result if "error" in op.result else {**op.result, "replayed": True}
 
         # Enumerate active concepts including protected pages and meta, fail closed on a

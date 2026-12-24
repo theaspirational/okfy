@@ -39,8 +39,9 @@ from typing import Protocol
 from okfy import memory, proposals as p
 from okfy.actor import utc_now
 from okfy.bundle import PROPOSAL_DIR, Bundle
-from okfy.evolution import (Operation, _rows, blob, digest, fragment_problem, git, head, pending_rows,
-                            refuse, regular_path, salvage_line, salvage_record)
+from okfy.evolution import (Operation, _rows, blob, digest, fragment_problem, git, head,
+                            only_proposals, only_salvaged, pending_rows, refuse, regular_path,
+                            salvage_line, salvage_record)
 from okfy.gitenv import run_git
 from okfy.index import index_path
 from okfy.validate import checked_direct_policy, ledger_prefix_check
@@ -506,6 +507,47 @@ def _check_live(op, ref, new):
         refuse("the commit does not carry every salvage record of the live log")
 
 
+def _epoch_problem(op, epoch):
+    """Why nothing may be published on top of this epoch, or None."""
+    if epoch.strip("0"):
+        try:
+            last = _read_epoch(op.bundle, epoch)
+        except Held as exc:
+            return str(exc)
+        if last["outcome"] == "published" and last["commit"] not in git(
+                op.bundle, "rev-list", "--first-parent", op.parent).decode("ascii").split():
+            return "mixed refs: the epoch names a commit the branch's first-parent history lacks"
+    return None
+
+
+def name_unreadable_ledger(op):
+    """For the callers of `publish`, when `op` was refused before it: give `op.result` the code
+    E_PUBLICATION_LEDGER_UNREADABLE if unreadable uncommitted ledger rows are all that is in the way.
+    Any sign of an effect, or a check that fails, leaves E_MEMORY_UNCERTAIN. Changes nothing else."""
+    if op.unreadable is None:
+        return
+    b, ledger = op.bundle, memory.MEMORY_FILE
+    try:
+        rows = memory._parse_lines(op.unreadable.decode("utf-8", "replace"))[0]
+        if op.id.encode() in op.unreadable or not only_proposals(rows):
+            return
+        p._refuse_if_ledger_rewritten(b, ledger)        # also the index, and a pending publication
+        for rel in (LOG, *(f"{cid}.md" for cid in op.expected)):
+            path = regular_path(b, b.root / rel)
+            live, committed = path.read_bytes() if path.exists() else None, blob(b, op.parent, rel)
+            if live != committed and not (rel == LOG and live is not None and only_salvaged(
+                    committed, live, op.before[b.root / ledger])):
+                return
+        if _epoch_problem(op, _ref(b, EPOCH)):
+            return
+    except Exception:
+        return
+    op.result = {**op.result, "error": "E_PUBLICATION_LEDGER_UNREADABLE",
+                 "way_out": "keep the request and its operation_id. Recover any outstanding intent, "
+                            "then read okfy.publication.ledger_state: reconcile moves a torn fragment, "
+                            "the owner settles anything else. Then send the same request with a new attempt"}
+
+
 def publish(op, host, lock, action, actor, changes, note="", observed=None):
     """In place of `op.apply`, for the callers that hold `review_lock` (`lock` is what it yields)."""
     b, attempt = op.bundle, host.attempt
@@ -517,17 +559,10 @@ def publish(op, host, lock, action, actor, changes, note="", observed=None):
     ref, epoch = _branch(b), _ref(b, EPOCH)
     if not ref.startswith("refs/heads/"):
         refuse("HEAD must name a branch")
-    if epoch.strip("0"):
-        try:
-            last = _read_epoch(b, epoch)
-        except Held as exc:
-            op.result = op.uncertain(str(exc))
-            return op.result
-        if last["outcome"] == "published" and last["commit"] not in git(
-                b, "rev-list", "--first-parent", op.parent).decode("ascii").split():
-            op.result = op.uncertain("mixed refs: the epoch names a commit the branch's first-parent "
-                                     "history lacks")
-            return op.result
+    problem = _epoch_problem(op, epoch)
+    if problem:
+        op.result = op.uncertain(problem)
+        return op.result
     try:
         result = _apply_isolated(op, host.scratch, ref, action, actor, changes, note, observed)
     except OSError as exc:

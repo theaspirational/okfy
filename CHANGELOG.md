@@ -50,6 +50,12 @@ command was not recorded and names the proposal files that HEAD has and the work
 them. The other tools and their answers are unchanged. See
 [reconciling after an interruption](docs/evolutionary-memory.md#reconciling-after-an-interruption).
 
+On that connection `okfy_write` and `okfy_reorganize` answer `E_PUBLICATION_LEDGER_UNREADABLE` instead of
+`E_MEMORY_UNCERTAIN`, with the same five fields and `effect: "uncertain"`, when they stop before the intent
+only because uncommitted ledger rows cannot be read. Other unclear states keep `E_MEMORY_UNCERTAIN`, and
+ordinary connections are unchanged. See
+[unreadable pending ledger](docs/evolutionary-memory.md#unreadable-pending-ledger).
+
 `review accept`, `review reject`, `dismiss` and `refine` now refuse with `E_MEMORY_LINE`, before they
 change anything, while the uncommitted part of `meta/memory.jsonl` holds an unreadable row. Before, they
 ended a torn row with their own and committed both. A whole last row that lacks only its line end is

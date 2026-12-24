@@ -108,6 +108,11 @@ CODES: dict[str, dict] = {
         "summary": "the host did not store the intent of a published memory write; no ref was touched",
         "way_out": "restore the host's storage, then retry with a new attempt",
     },
+    "E_PUBLICATION_LEDGER_UNREADABLE": {
+        "kind": "error",
+        "summary": "a published memory write stopped before its intent: uncommitted rows of meta/memory.jsonl cannot be read, and nothing else was found in the way",
+        "way_out": "recover any outstanding intent, then read okfy.publication.ledger_state: reconcile moves a torn fragment, the owner settles anything else; then send the same request with a new attempt",
+    },
     "E_PUBLICATION_NOT_PUBLISHED": {
         "kind": "error",
         "summary": "this publication attempt did not move the branch and, by the epoch ref, no longer can",

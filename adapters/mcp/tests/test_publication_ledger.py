@@ -5,6 +5,7 @@ python3 -m unittest adapters/mcp/tests/test_publication_ledger.py"""
 import hashlib
 import json
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -1137,6 +1138,144 @@ class Reconcile(SalvageFixture):
             with self.subTest(tail=tail[-12:]):
                 self.ledger.write_bytes(base + row + tail)
                 self.refused_by(self.look(), reason)
+
+
+class UnreadableLedger(SalvageFixture):
+    CODE, FIELDS = "E_PUBLICATION_LEDGER_UNREADABLE", {"error", "effect", "operation_id", "message", "way_out"}
+
+    def request(self, tool, operation, private=True):
+        sha = evolution.digest((self.root / "notes/a.md").read_bytes())
+        args = {"actor": ACTOR, "operation_id": operation}
+        if private:
+            args["attempt"] = str(uuid.uuid4())
+        if tool == "okfy_write":
+            return {**args, "concept_id": "notes/a", "content": "Newer.", "expect_sha256": sha}
+        return {**args, "action": "move", "source": "notes/a", "destination": "notes/b",
+                "bases": {"notes/a": sha, "notes/b": "absent"}}
+
+    def stops(self, code, tool="okfy_write", operation=None, private=True):
+        """The real tool's refusal: no record request came first, and nothing changed."""
+        operation = operation or str(uuid.uuid4())
+        with Server(self.base, private=private) as server:
+            before, refs = self.snapshot(), self.git("for-each-ref")
+            server.send("tools/call", name=tool, arguments=self.request(tool, operation, private))
+            message = json.loads(server.proc.stdout.readline())
+            self.assertEqual(message.get("id"), server.ids, message)
+            self.assertEqual((self.snapshot(), self.git("for-each-ref")), (before, refs))
+        out = json.loads(message["result"]["content"][0]["text"])
+        self.assertEqual((out["error"], out["effect"]), (code, "uncertain"), out)
+        self.assertEqual(set(out), self.FIELDS)
+        self.assertEqual(out["operation_id"], operation)
+        self.assertNotIn("secret", json.dumps(out))
+        return out
+
+    def test_unreadable_rows_and_the_ordinary_answer(self):
+        base, row = self.committed(), self.propose("First")
+        for bad in (row[:40], row + row[:40], row[:40] + b"\n", row + b"[]\n" + row, b"\xff\n", b"\0" * 9):
+            self.ledger.write_bytes(base + bad)
+            for tool in ("okfy_write", "okfy_reorganize"):
+                with self.subTest(bad=bad[-12:], tool=tool):
+                    private = self.stops(self.CODE, tool)
+                    plain = self.stops("E_MEMORY_UNCERTAIN", tool, private=False)
+                    self.assertEqual(private["message"], plain["message"])
+                    self.assertIn("do not rebase or use a new ID", plain["way_out"])
+
+    def test_then_salvage_and_the_same_request(self):
+        rows, torn = self.tear("First")
+        operation = str(uuid.uuid4())
+        self.stops(self.CODE, operation=operation)
+        self.salvaged(self.look(), rows, torn)
+        self.assertEqual(self.publish()["settlement"], "settled")
+        self.tear("Second")             # after a settled publication, and with an epoch
+        self.stops(self.CODE)
+
+    def test_a_saved_but_uncut_fragment(self):
+        self.tear("First")
+        died = subprocess.run([sys.executable, "-c", DIE, str(self.root), "0"],
+                              input=json.dumps(self.look()), text=True, capture_output=True)
+        self.assertEqual(died.returncode, -signal.SIGKILL, died.stderr)
+        self.stops(self.CODE)
+
+    def test_other_uncertainty_keeps_its_code(self):
+        base, row, operation = self.committed(), self.propose("First"), str(uuid.uuid4())
+        accept = json.dumps({**json.loads(row), "event": "accept"}).encode() + b"\n"
+        altered = base.replace(b"fixture/1", b"fixture/2")
+        for name, live in (("mutation", accept), ("mixed", accept + row[:40]), ("mixed", row[:40] + b"\n" + accept),
+                           ("own id", b'{"receipt": {"id": "' + operation.encode())):
+            with self.subTest(name):
+                self.ledger.write_bytes(base + live)
+                self.stops("E_MEMORY_UNCERTAIN", operation=operation)
+        for live in (altered + row[:40], base[:40], b""):
+            with self.subTest("prefix", live=live[:20], size=len(live)):
+                self.ledger.write_bytes(live)
+                self.stops("E_MEMORY_UNCERTAIN")
+        with self.subTest("index prefix"):
+            self.ledger.write_bytes(altered)
+            self.git("add", LEDGER)
+            self.ledger.write_bytes(base + row[:40])
+            self.stops("E_MEMORY_UNCERTAIN")
+            self.git("reset", "-q")
+        for path in (self.root / "notes/a.md", self.log):
+            with self.subTest("dirty", path=path.name):
+                was = path.read_bytes()
+                path.write_bytes(was + b"More.\n")
+                self.stops("E_MEMORY_UNCERTAIN")
+                path.write_bytes(was)
+        self.stops(self.CODE)
+
+    def test_epoch_and_pending_publication(self):
+        self.assertEqual(self.publish()["settlement"], "settled")
+        new = self.git("rev-parse", "HEAD").decode().strip()
+        epoch = self.git("rev-parse", "refs/okfy/epoch").decode().strip()
+        torn = b'{"event": "prop'
+        self.git("read-tree", "HEAD~")          # as if the index had not followed the refs
+        self.git("update-index", "--add", "--cacheinfo",
+                 "100644," + self.git("rev-parse", f"HEAD:{LEDGER}").decode().strip() + "," + LEDGER)
+        self.ledger.write_bytes(self.committed() + torn)
+        self.stops("E_MEMORY_UNCERTAIN")
+        self.git("read-tree", "HEAD")
+        self.stops(self.CODE)
+        wrong = subprocess.run(["git", "-C", str(self.root), "hash-object", "-w", "--stdin"], input=b"{}",
+                               check=True, capture_output=True).stdout.decode().strip()
+        self.git("update-ref", "refs/okfy/epoch", wrong)
+        self.stops("E_MEMORY_UNCERTAIN")
+        self.git("update-ref", "refs/okfy/epoch", epoch)
+        self.git("reset", "-q", "--hard", "HEAD~")
+        self.assertNotEqual(self.git("rev-parse", "HEAD").decode().strip(), new)
+        self.ledger.write_bytes(self.committed() + torn)
+        self.stops("E_MEMORY_UNCERTAIN")
+
+    def test_committed_operation_and_after_the_intent(self):
+        done = self.publish()
+        row = self.committed().splitlines(True)[-1]
+        self.assertIn(done["operation_id"].encode(), row)
+        self.ledger.write_bytes(self.committed() + row[:40])
+        # Committed: the receipt answers (here for another request), not the ledger's end.
+        with Server(self.base) as server:
+            out = server.call("okfy_write", **self.request("okfy_write", done["operation_id"]))
+        self.assertEqual((out["error"], out["effect"]), ("E_MEMORY_OPERATION", "refused"), out)
+        self.ledger.write_bytes(self.committed())
+        # Torn while the host stores the intent: fenced, as before.
+        with Server(self.base) as server:
+            server.send("tools/call", name="okfy_write",
+                        arguments=self.request("okfy_write", str(uuid.uuid4())))
+            call = server.ids
+            while (message := json.loads(server.proc.stdout.readline())).get("id") != call \
+                    or "method" in message:
+                self.ledger.write_bytes(self.committed() + row[:40])
+                server.line({"id": message["id"], "result": {"stored": True}})
+        out = json.loads(message["result"]["content"][0]["text"])
+        self.assertEqual(out["error"], "E_PUBLICATION_NOT_PUBLISHED", out)
+
+    def test_a_held_lock_is_waited_for(self):
+        self.tear("First")
+        with Server(self.base) as server:
+            with proposals.review_lock(self.bundle, direct=True):
+                server.send("tools/call", name="okfy_write",
+                            arguments=self.request("okfy_write", str(uuid.uuid4())))
+                self.assertFalse(select.select([server.proc.stdout], [], [], 1)[0])
+            out = json.loads(json.loads(server.proc.stdout.readline())["result"]["content"][0]["text"])
+        self.assertEqual(out["error"], self.CODE)
 
 
 if __name__ == "__main__":

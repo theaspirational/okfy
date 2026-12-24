@@ -326,6 +326,38 @@ and recover answer `uncertain` meanwhile. After that, recover moves the epoch, a
 transaction's precondition is false for good. The epoch names one attempt, is replaced each time
 and is not a log. Do not delete or restore `refs/okfy/epoch` by hand.
 
+<a id="checking-the-pending-ledger"></a>**Checking the pending ledger.** `publication.ledger_state(bundle)` is for a host that must know
+whether its pending proposals are intact. Under the review lock it compares `meta/memory.jsonl` with
+HEAD's version and applies the rule a direct write applies to uncommitted rows: only `propose` and
+`superseded`, none with a `receipt`. It writes nothing, not even a missing lock file, and has no
+repair. Every key is always there:
+
+| Key | Content |
+|---|---|
+| `version`, `path` | `1`, `meta/memory.jsonl` |
+| `state`, `reason` | see below; `reason` is a fixed text for a person (`null` when `valid`), do not match on it |
+| `head` | the commit everything was compared with |
+| `file` | `{length, sha256}` of the whole live file |
+| `committed` | `{length, sha256}` of HEAD's version, byte for byte |
+| `pending` | `{length, sha256, rows}` of the complete valid rows after it; length 0 when there are none. Only in `valid` and `torn` |
+| `torn` | `{length, sha256, kind}` of a last row without its LF. Only in `torn` |
+
+Lengths are bytes, and a missing file or version counts as empty, as in the intent. In `valid` and
+`torn` the file is exactly `committed`, then `pending`, then `torn`.
+
+| `state` | Meaning |
+|---|---|
+| `valid` | the committed rows and only complete proposal rows, or none |
+| `torn` | the same, then bytes without a final LF. `kind` is `proposal` (a whole valid row, only the LF is missing), `fragment` (not whole JSON) or `other` (whole JSON, but not a proposal's row) |
+| `invalid` | a complete uncommitted row is unreadable, of another event, or carries a receipt. It wins over `torn` |
+| `changed` | the committed rows are altered or missing in the file or the index. Also the state between the refs and the files of a publication: run `recover` first |
+| `unknown` | the lock is held, HEAD or the file moved meanwhile, only the line endings differ, or something could not be read. All measurements are `null`; ask again |
+
+No answer allows discarding bytes. A `proposal` without its LF is a filed proposal, and OKFy's next
+append supplies the LF; a `fragment` may be what is left of one. A `fragment` or `other`
+is the owner's to settle. `valid` is about this ledger only: not about the queue files, the pages,
+the rest of the index, or whether the rows already in HEAD are readable.
+
 **What a refresh touches.** A page or index entry moves only if it is exactly the old version;
 the new version is left as it is. Anything else is a draft or a staged edit: it is kept and
 reported as `diverged`. `superseded` means a later commit changed that page. `lost`, for

@@ -245,6 +245,11 @@ and never committed in place. An unusable value, or `--http`, refuses to start.
 - Server request ids start at 0 and are independent of the client's ids.
 - `okfy_publication_recover(intent)` returns `okfy.publication.recover(bundle, intent)` as it is,
   without the original request and without a record request. It is listed on this connection only.
+- `okfy_publication_ledger()` says whether the uncommitted end of `meta/memory.jsonl` is only
+  complete pending proposal rows. It takes no arguments, changes nothing, returns lengths and
+  SHA256 without content, and is listed on this connection only. The answer is
+  [`okfy.publication.ledger_state`](../../docs/evolutionary-memory.md#checking-the-pending-ledger).
+  Treat an answer without `state` as `unknown`.
 - Other calls are answered meanwhile.
 - After cancelling the tool call, or losing the connection, the outcome is **uncertain**: the
   publication may have happened, and neither a result nor the second request is promised. Call

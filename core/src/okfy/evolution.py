@@ -169,6 +169,18 @@ def _rows(data):
     return rows
 
 
+def pending_rows(data):
+    """(rows, None) when the uncommitted ledger bytes `data` are only what filing proposals
+    appends, else (None, reason). The reason names no content."""
+    try:
+        rows = _rows(data)
+    except ValueError:
+        return None, "unsettled ledger: unreadable rows"
+    if any(r["event"] not in ("propose", "superseded") or "receipt" in r for r in rows):
+        return None, "unsettled ledger: uncommitted mutation"
+    return rows, None
+
+
 class ReceiptConflict(ValueError):
     pass
 
@@ -264,11 +276,11 @@ class Operation:
                         isinstance(r.get("receipt"), dict) and r["receipt"].get("id") == self.id
                         for r in _rows(baseline)):
                     return "receipt row without a verifiable operation commit"
-                rows = _rows(live[len(baseline):])
             except ValueError:
                 return "unsettled ledger: unreadable rows"
-            if any(r["event"] not in ("propose", "superseded") or "receipt" in r for r in rows):
-                return "unsettled ledger: uncommitted mutation"
+            reason = pending_rows(live[len(baseline):])[1]
+            if reason:
+                return reason
         return None
 
     def uncertain(self, reason="could not confirm commit or rollback"):

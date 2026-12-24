@@ -596,7 +596,14 @@ def build_server(path: Path, journal: Path | None = None,
             what `okfy.publication.recover` returns; the host stores the `intent` in it."""
             return handlers.safe_call(publication.recover, target.bundle, intent)
 
+        def okfy_publication_ledger() -> dict:
+            """For the host, not for a model. Whether the memory ledger is HEAD's committed
+            rows plus only complete pending proposal rows: `state`, lengths and sha256, no
+            content. Read-only. Returns what `okfy.publication.ledger_state` returns."""
+            return handlers.safe_call(publication.ledger_state, target.bundle)
+
         mutation_tool()(okfy_publication_recover)
+        mutation_tool()(okfy_publication_ledger)
 
     return mcp
 

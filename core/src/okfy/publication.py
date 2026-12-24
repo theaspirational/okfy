@@ -25,6 +25,7 @@ What is new, and why git or OKFy does not already do it:
 The caller keeps the intent (see `Host`). OKFy stores no copy of it, and it holds
 lengths and hashes, never file contents. See docs/evolutionary-memory.md.
 """
+import contextlib
 import fcntl
 import json
 import os
@@ -36,10 +37,10 @@ from typing import Protocol
 
 from okfy import memory, proposals as p
 from okfy.bundle import Bundle
-from okfy.evolution import Operation, _rows, blob, digest, git, head, refuse, regular_path
+from okfy.evolution import Operation, _rows, blob, digest, git, head, pending_rows, refuse, regular_path
 from okfy.gitenv import run_git
 from okfy.index import index_path
-from okfy.validate import checked_direct_policy
+from okfy.validate import checked_direct_policy, ledger_prefix_check
 
 EPOCH = "refs/okfy/epoch"
 LOG = "log.md"
@@ -625,6 +626,22 @@ def _bind(bundle, intent, request):
     return op
 
 
+@contextlib.contextmanager
+def _reading(bundle):
+    """The review lock, shared, for a caller that changes nothing: a missing lock file is not
+    created (yields None). Raises BlockingIOError while a writer, or a git child of one, has it."""
+    try:
+        fd = os.open(index_path(bundle).parent / "review.lock", os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        yield None
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def status(bundle, intent, request=None):
     """What became of an attempt, without changing anything: no lock file, index refresh or ref.
 
@@ -635,20 +652,79 @@ def status(bundle, intent, request=None):
     intent's commit and must match the intent's request digest and `plan` exactly."""
     op = _bind(bundle, intent, request)
     try:
-        fd = os.open(index_path(bundle).parent / "review.lock", os.O_RDONLY | os.O_NOFOLLOW)
-    except FileNotFoundError:
-        fd = None
-    try:
-        if fd is not None:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        return _outcome(bundle, op, intent, _position(bundle, op, intent))
+        with _reading(bundle):
+            return _outcome(bundle, op, intent, _position(bundle, op, intent))
     except BlockingIOError:
         return _held(op, intent, "a writer, or a git child that outlived one, still holds the review lock")
     except Exception as exc:
         return _unread(op, intent, exc)
-    finally:
-        if fd is not None:
-            os.close(fd)
+
+
+def _extent(data):
+    return {"length": len(data), "sha256": digest(data)}
+
+
+def _last_row(data):
+    """What a last row without its LF is. No kind says that the bytes may be discarded."""
+    if pending_rows(data)[0]:
+        return "proposal"       # whole: only the LF is missing
+    try:
+        json.loads(data.decode("utf-8"))
+    except ValueError:
+        return "fragment"
+    return "other"              # whole JSON, but not a row that filing a proposal appends
+
+
+def _read_ledger(bundle):
+    """One look at HEAD and `meta/memory.jsonl`: (state, reason, the measured parts)."""
+    main = Operation(bundle, None, None, {"bases": {}}, probe=False).parent     # checks the repository
+    path = regular_path(bundle, bundle.root / memory.MEMORY_FILE)
+    live = path.read_bytes() if path.exists() else b""
+    committed = blob(bundle, main, memory.MEMORY_FILE) or b""
+    seen = {"head": main, "file": _extent(live), "committed": _extent(committed)}
+    rest = live[len(committed):]
+    whole = live.startswith(committed)
+    if ledger_prefix_check(bundle, memory.MEMORY_FILE).outcome == "rewritten":
+        return "changed", ("the index" if whole else "the file") + " lacks the committed rows", seen
+    if not whole:       # equal to that check only after it folds line endings: no byte offset holds
+        return "unknown", "the file has other line endings than the committed rows", {}
+    if rest and committed and not committed.endswith(b"\n") and not rest.startswith((b"\n", b"\r\n")):
+        return "changed", "the last committed row was extended", seen
+    cut = rest.rfind(b"\n") + 1
+    rows, reason = pending_rows(rest[:cut])
+    if reason:
+        return "invalid", reason, seen
+    seen["pending"] = {**_extent(rest[:cut]), "rows": len(rows)}
+    if rest[cut:]:
+        seen["torn"] = {**_extent(rest[cut:]), "kind": _last_row(rest[cut:])}
+        return "torn", "the last row has no line end", seen
+    return "valid", None, seen
+
+
+def ledger_state(bundle):
+    """What `meta/memory.jsonl` holds beyond HEAD's version of it, as lengths and SHA256 only, for
+    a host that must decide whether its pending proposals are intact. Changes nothing and proposes
+    no repair. Always answers with every key; docs/evolutionary-memory.md has the table.
+
+    `valid`: the committed bytes, then only complete proposal rows, perhaps none. `torn`: the same
+    and then a last row without its LF; `torn.kind` says whether that is a whole proposal row, a
+    fragment or something else, and never that it may be discarded. `invalid`: a
+    complete uncommitted row is unreadable or not a proposal's. `changed`: the committed rows are
+    not there as committed. `unknown`: not read, or not twice the same; nothing is measured then."""
+    try:
+        with _reading(bundle) as lock:
+            first = _read_ledger(bundle)
+            # The lock binds OKFy's own writers only. Without a lock file it bound nobody.
+            if _read_ledger(bundle) != first or (
+                    lock is None and os.path.lexists(index_path(bundle).parent / "review.lock")):
+                first = "unknown", "HEAD or the file changed while it was read", {}
+    except BlockingIOError:
+        first = "unknown", "a writer, or a git child that outlived one, still holds the review lock", {}
+    except Exception as exc:        # its text may quote the bundle
+        first = "unknown", f"could not read the ledger ({type(exc).__name__})", {}
+    state, reason, seen = first
+    return {"version": 1, "state": state, "reason": reason, "path": memory.MEMORY_FILE,
+            **dict.fromkeys(("head", "file", "committed", "pending", "torn")), **seen}
 
 
 def operation_status(bundle, operation_id, request):

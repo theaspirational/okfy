@@ -31,6 +31,11 @@ by refs only after the client confirmed, on the same connection, that it stored 
 No tool there files a proposal: `okfy_propose` is absent and a proposal-only write is refused. Without the variable the tools are unchanged, and
 `--http` refuses it. See [the adapter's README](adapters/mcp/README.md#private-publication-host-stdio).
 
+`okfy_publication_ledger`, on that connection only, says whether the memory ledger is HEAD's
+committed rows plus only complete proposal rows, as lengths and SHA256 without content, and tells
+altered committed rows, invalid rows and a last row without its line end apart. It is read-only. See
+[checking the pending ledger](docs/evolutionary-memory.md#checking-the-pending-ledger).
+
 ### Every verb that commits waits its turn
 
 `refine`, `dismiss`, `stale`, `ledger add`, `dissent add`/`waive`, `eval run`/`verdict` and

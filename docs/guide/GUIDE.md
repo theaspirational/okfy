@@ -1096,7 +1096,7 @@ it is inference). "I checked" is not evidence, and a proposal can never carry
 | `E_PROPOSAL_REJECTED` | the owner already rejected this text (or a cosmetic variant: case, whitespace, emphasis, trailing punctuation), or a concept holding it was deleted; a genuine paraphrase is not recognised | `--reopen "<what changed>"`, with new evidence |
 | `E_PROPOSAL_DUPLICATE` | a create whose title already names a concept | `--extends <id>` |
 | `E_PROPOSAL_SECRET` | the text carries a secret-shaped value (API key, token, private key) | remove it and refer to where it lives (env var name, vault path) |
-| `E_MEMORY_LINE` | `meta/memory.jsonl` has an unreadable line; a direct write refuses on it too, before it changes anything | the owner repairs it; `okfy validate` lists it |
+| `E_MEMORY_LINE` | `meta/memory.jsonl` has an unreadable line; a direct write refuses on it too, before it changes anything, and so do `review accept`/`reject`, `dismiss` and `refine` when the line is uncommitted | the owner repairs it; `okfy validate` lists it |
 | `E_PROPOSAL_LANE` | `--supersedes` names an open proposal with a different actor or target | file a separate proposal, or ask the owner to reject the old one |
 | `E_PROPOSAL_GAP_CAP` | this actor already has 10 open `--action gap` proposals | the owner clears the queue (`okfy review list`/accept/reject), or withdraw one with `--supersedes` |
 | `E_GAP_ROW_EXISTS` | accepting a gap as not-covered would duplicate an existing lexicon row for that exact term | reject the proposal — the row is already there |

@@ -43,6 +43,11 @@ secret-shaped fragments are refused unchanged. The next memory commit accepts an
 lines; any other uncommitted change of `log.md` still stops it. See
 [salvaging a torn fragment](docs/evolutionary-memory.md#salvaging-a-torn-fragment).
 
+`review accept`, `review reject`, `dismiss` and `refine` now refuse with `E_MEMORY_LINE`, before they
+change anything, while the uncommitted part of `meta/memory.jsonl` holds an unreadable row. Before, they
+ended a torn row with their own and committed both. A whole last row that lacks only its line end is
+still accepted, and an unreadable row that is already committed does not block them.
+
 ### Every verb that commits waits its turn
 
 `refine`, `dismiss`, `stale`, `ledger add`, `dissent add`/`waive`, `eval run`/`verdict` and

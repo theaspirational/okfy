@@ -326,6 +326,47 @@ def _refuse_unreadable_ledger(bundle: Bundle, what: str) -> None:
             "the owner repairs the ledger, then try again")
 
 
+def _refuse_damaged_tail(bundle: Bundle, what: str) -> None:
+    """`E_MEMORY_LINE` when what `meta/memory.jsonl` holds beyond HEAD's version is not whole,
+    readable rows: an owner decision would end a torn row with its own and commit both. Call it
+    under the lock, before the first write.
+
+    A readable last row that lacks only its LF passes (`memory.record` supplies it), and so does a
+    bad row HEAD already has: refusing would not take it back. Without a repository of its own
+    nothing tells old rows from new ones, so only a last row without its LF is judged."""
+    path = bundle.root / memory.MEMORY_FILE
+    if not path.is_file():
+        return
+    lines = path.read_bytes().split(b"\n")
+    known = len(lines) - 1
+    if (bundle.root / ".git").exists():
+        shown = run_git(bundle.root, "show", f"HEAD:{memory.MEMORY_FILE}", capture_output=True)
+        committed = shown.stdout.split(b"\n") if shown.returncode == 0 else [b""]
+        known = len(committed) - 1
+        # HEAD's last row may lack its LF; it is HEAD's as long as nothing was glued to it.
+        last = committed[-1].removesuffix(b"\r")
+        if last and lines[known:] and lines[known].removesuffix(b"\r") == last:
+            known += 1
+    try:
+        tail = [line.decode("utf-8") for line in lines[known:]]
+        # The empty lines keep the reported line number that of the file.
+        problems = memory._parse_lines("\n" * known + "\n".join(tail))[1]
+        if not problems and tail and tail[-1] and not tail[-1].strip():
+            problems = [f"{memory.E_MEMORY_LINE}: {memory.MEMORY_FILE} line {len(lines)}: "
+                        "only whitespace, no line end"]
+    except (ValueError, RecursionError) as exc:
+        problems = [f"{memory.E_MEMORY_LINE}: {memory.MEMORY_FILE}: an uncommitted row cannot be "
+                    f"read ({type(exc).__name__})"]
+    if problems:
+        raise ValueError(
+            f"{problems[0]}; {what} would commit that damaged row — refused before anything is "
+            "written or committed. If okfy.publication.ledger_state (okfy_publication_ledger on a "
+            "private host connection) reports `torn` with kind `fragment`, pass its answer to "
+            "okfy.publication.salvage (okfy_publication_salvage), which keeps the bytes in log.md. "
+            "If that is refused too, or the state is another, the owner saves a copy and repairs "
+            "the uncommitted row by hand, leaving the committed rows as they are. Then try again")
+
+
 def _flag_reject_hashes(flag_type: str | None, target: str | None,
                         query: str | None, note: str) -> tuple[str, str]:
     """A flag's rejected-content tombstone is keyed on (target-or-normalized-
@@ -1904,6 +1945,7 @@ def _accept(bundle: Bundle, proposal_id: str, archetype=None, *,
     # re-checks the same predicate again as a backstop; see
     # `_refuse_if_ledger_rewritten`'s docstring for why that is deliberate.
     _refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE)
+    _refuse_damaged_tail(bundle, "a review accept")
 
     # A flag/gap filed on `--query` alone has no real target concept — the
     # proposal-id-derived fallback (kebab of its own title) would otherwise
@@ -2192,6 +2234,7 @@ def _reject(bundle: Bundle, proposal_id: str, reason: str = "", *,
     # `_refuse_if_ledger_rewritten`'s docstring. `_commit` below still
     # re-checks as the backstop.
     _refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE)
+    _refuse_damaged_tail(bundle, "a review reject")
     if review_path_policy(bundle) is not None:
         from okfy.evolution import regular_path
         for path in (c.path, bundle.root / "log.md", bundle.root / memory.MEMORY_FILE):
@@ -2239,6 +2282,7 @@ def dismiss(bundle: Bundle, concept_id: str, reason: str) -> None:
     `content_sha256`/`action` are carried over from the standing reject row
     rather than invented fresh, so the dismiss visibly answers the SAME
     rejected text the reject itself named."""
+    _refuse_damaged_tail(bundle, "a dismiss")
     c = bundle.get(concept_id)
     if c is None:
         raise KeyError(f"concept not found: {concept_id}")
@@ -2269,6 +2313,7 @@ def refine(bundle: Bundle, concept_id: str, text: str, message: str = "") -> Non
     `origin: owner-refine` distinguishes it from a proposal's `accept`
     without inventing a new event kind — a refine has no proposal behind it,
     but it is exactly as much a content write as one that does."""
+    _refuse_damaged_tail(bundle, "a refine")
     existing = bundle.get(concept_id)
     if existing is None:
         raise KeyError(f"concept not found: {concept_id}")

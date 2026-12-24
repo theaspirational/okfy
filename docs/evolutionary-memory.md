@@ -389,6 +389,12 @@ The next direct write, published or in place, accepts an uncommitted `log.md` th
 plus only such records, each once and each for a cut in this very ledger, and commits them with its own
 line. Any other uncommitted change of `log.md` stops it as before.
 
+`review accept`, `review reject`, `dismiss` and `refine` commit the ledger as it is. While its uncommitted
+part holds a row that cannot be read, torn or complete, they refuse with `E_MEMORY_LINE` before they
+change anything, also between the two steps above. Salvage the fragment, or have the owner repair the
+uncommitted row, and repeat the decision. A readable row that lacks only its LF stops none of them, nor
+does an unreadable row that HEAD already has.
+
 **What a refresh touches.** A page or index entry moves only if it is exactly the old version;
 the new version is left as it is. Anything else is a draft or a staged edit: it is kept and
 reported as `diverged`. `superseded` means a later commit changed that page. `lost`, for

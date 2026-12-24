@@ -362,7 +362,7 @@ publication.salvage(Bundle(sys.argv[1]), json.load(sys.stdin))
 """
 
 
-class Salvage(Fixture):
+class SalvageFixture(Fixture):
     TOOL = "okfy_publication_salvage"
 
     def setUp(self):
@@ -423,6 +423,8 @@ class Salvage(Fixture):
             elif message.get("id") == call:
                 return json.loads(message["result"]["content"][0]["text"])
 
+
+class Salvage(SalvageFixture):
     def test_only_on_the_private_connection(self):
         with Server(self.base, private=False) as plain:
             self.assertNotIn(self.TOOL, {t["name"] for t in plain.ask("tools/list")["tools"]})
@@ -652,6 +654,135 @@ class Salvage(Fixture):
         self.assertEqual((out["outcome"], out["settlement"]), ("published", "settled"), out)
         self.assertEqual(self.log.read_bytes(), self.git("show", "HEAD:log.md"))
         self.assertEqual(len(self.records()), 1)
+
+
+class OwnerDecisions(SalvageFixture):
+    """`accept`, `reject`, `dismiss` and `refine` commit the ledger: never a damaged end of it."""
+
+    def setUp(self):
+        super().setUp()
+        self.pid = lambda word: next(self.bundle.concept_id(p) for p in (self.root / "proposals").glob("*.md")
+                                     if word in p.read_text())
+        (self.root / "notes/b.md").write_text(
+            frontmatter.serialize(evolution.minimal_metadata("notes/b", "Old."), "Old."))
+        self.git("add", "notes/b.md")
+        self.rejection("Settled")
+        self.base_log = self.log.read_bytes()
+
+    def rejection(self, word):
+        """A standing one on a page of its own, for `dismiss` to answer."""
+        proposals.propose(self.bundle, {**evolution.minimal_metadata("notes/b", word), "title": word},
+                          f"{word} text.", "notes/b", "update", word, actor=ACTOR)
+        proposals.reject(self.bundle, self.pid(word), "no")
+
+    def decisions(self, word):
+        text = (self.root / "notes/a.md").read_text() + f"{word} refined.\n"
+        return {"reject": lambda: proposals.reject(self.bundle, self.pid(word), "no"),
+                "accept": lambda: proposals.accept(self.bundle, self.pid(word)),
+                "dismiss": lambda: proposals.dismiss(self.bundle, "notes/b", "settled"),
+                "refine": lambda: proposals.refine(self.bundle, "notes/a", text)}
+
+    def everything(self):
+        """Every file with its time, .git included: index, refs, reflogs and objects."""
+        return self.snapshot(), self.git("ls-files", "-s"), self.git("for-each-ref")
+
+    def stopped(self, word):
+        for name, decide in self.decisions(word).items():
+            with self.subTest(decision=name):
+                before = self.everything()
+                with self.assertRaisesRegex(ValueError, "^E_MEMORY_LINE: ") as caught:
+                    decide()
+                self.assertEqual(self.everything(), before)
+                self.assertIn("okfy.publication.salvage", str(caught.exception))
+                self.assertNotIn("secret text", str(caught.exception))
+
+    def test_damaged_ends_stop_every_decision(self):
+        rows = self.propose("First")
+        whole = self.ledger.read_bytes()
+        for tail in (rows[:40], rows[:-2], b"\0" * 9, b"\xc3", b"  ", b"{}", rows[:-1] + b"\0", rows[:-1] + rows[:30],
+                     rows[:-1] + rows[:-1], rows[:40] + b"\n", rows[:40] + b"\n" + rows, b"\xff\n",
+                     b'{"a":' + b"[" * 200000, b'{"a": ' + b"9" * 5000):
+            with self.subTest(tail=tail[-20:], length=len(tail)):
+                self.ledger.write_bytes(whole + tail)
+                self.stopped("First")
+
+    def test_the_line_is_named_and_the_command_line_refuses_too(self):
+        rows, _ = self.tear("First")
+        before = self.everything()
+        out = subprocess.run([sys.executable, "-m", "okfy.cli", "review", "reject", str(self.root),
+                              self.pid("First"), "--reason", "no"], text=True, capture_output=True)
+        self.assertNotEqual(out.returncode, 0)
+        line = (self.committed() + rows).count(b"\n") + 1
+        self.assertIn(f"E_MEMORY_LINE: {LEDGER} line {line}: not JSON", out.stdout + out.stderr)
+        self.assertNotIn("Traceback", out.stderr)
+        self.assertEqual(self.everything(), before)
+
+    def test_salvage_then_the_decision_then_an_independent_write(self):
+        for name in ("reject", "accept", "dismiss", "refine"):
+            with self.subTest(decision=name):
+                rows, torn = self.tear("Row" + name)
+                self.stopped("Row" + name)
+                self.salvaged(self.look(), rows, torn)
+                old = self.git("rev-parse", "HEAD")
+                self.decisions("Row" + name)[name]()
+                self.assertEqual(self.git("rev-parse", "HEAD~"), old)
+                self.assertEqual(self.committed(), self.ledger.read_bytes())
+                self.assertIn(rows, self.committed())
+                evolution._rows(self.committed())       # raises on any unreadable row
+                self.assertEqual(self.records(self.git("show", "HEAD:log.md")), self.records())
+                self.assertEqual(self.publish(f"After {name}.")["settlement"], "settled")
+                self.write(f"In place after {name}.")
+        self.assertEqual(len(self.records()), 4)
+
+    def test_between_the_saved_record_and_the_cut(self):
+        for point in ("1", "2"):
+            rows, torn = self.tear("Row" + point)
+            expected, live = self.look(), self.ledger.read_bytes()
+            died = subprocess.run([sys.executable, "-c", DIE, str(self.root), point],
+                                  input=json.dumps(expected), text=True, capture_output=True)
+            self.assertEqual(died.returncode, -signal.SIGKILL, died.stderr)
+            self.assertEqual((self.ledger.read_bytes(), len(self.records())), (live, int(point)))
+            self.stopped("Row" + point)
+            self.salvaged(expected, rows, torn)         # HEAD did not move: the same call still finishes
+            proposals.reject(self.bundle, self.pid("Row" + point), "no")
+            self.assertEqual(self.publish(f"After {point}.")["settlement"], "settled")
+
+    def test_a_whole_proposal_without_its_line_end_passes(self):
+        for name in ("dismiss", "refine", "reject", "accept"):
+            with self.subTest(decision=name):
+                rows = self.propose("Row" + name)
+                self.ledger.write_bytes(self.ledger.read_bytes()[:-1])
+                self.expect("torn", torn=extent(rows[:-1], kind="proposal"))
+                self.decisions("Row" + name)[name]()
+                self.assertIn(rows, self.committed())
+                evolution._rows(self.committed())
+                self.expect("valid", pending={**extent(b""), "rows": 0})
+        self.assertEqual(self.publish()["settlement"], "settled")
+
+    def test_what_is_committed_already_does_not_block(self):
+        """An unreadable row in HEAD, with or without its LF, and CRLF line ends in the file."""
+        for end in (b"\n", b""):
+            with self.subTest(end=end):
+                self.ledger.write_bytes(self.ledger.read_bytes() + b'{"old": "damage' + end)
+                self.git("commit", "-qm", "owner", "--", LEDGER)
+                proposals.refine(self.bundle, "notes/a", (self.root / "notes/a.md").read_text() + "More.\n")
+                self.assertEqual(self.committed(), self.ledger.read_bytes())
+        self.ledger.write_bytes(self.ledger.read_bytes().replace(b"\n", b"\r\n") + b'{"new')
+        with self.assertRaisesRegex(ValueError, "E_MEMORY_LINE"):
+            proposals.dismiss(self.bundle, "notes/b", "settled")
+        self.ledger.write_bytes(self.ledger.read_bytes()[:-5])
+        proposals.dismiss(self.bundle, "notes/b", "settled")
+
+    def test_without_a_repository_only_the_last_row_is_judged(self):
+        (self.root / ".git").rename(self.base / "elsewhere.git")
+        rows = self.ledger.read_bytes()
+        text = (self.root / "notes/a.md").read_text()
+        self.ledger.write_bytes(rows + b'{"old": "damage\n' + b'{"new')
+        with self.assertRaisesRegex(ValueError, "E_MEMORY_LINE"):
+            proposals.refine(self.bundle, "notes/a", text + "More.\n")
+        self.assertEqual((self.root / "notes/a.md").read_text(), text)
+        self.ledger.write_bytes(rows + b'{"old": "damage\n')
+        proposals.refine(self.bundle, "notes/a", text + "More.\n")
 
 
 if __name__ == "__main__":

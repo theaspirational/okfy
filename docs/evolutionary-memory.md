@@ -366,8 +366,10 @@ record belong together, not what the original arguments were. If git cannot read
 one of its objects (but see *Pruned objects* below), or the evidence is ambiguous, the answer is
 `uncertain` and nothing moves. An intent never allows staging the plan again; that needs the
 original steps. A record whose final `outcome` disagrees with the refs is `uncertain` as well.
-Intents of version 1 (one operation, pending rows in its commit) are refused: settle them with the OKFy
-that wrote them before upgrading.
+Intents of version 1 (the unreleased experiment: one operation, pending rows in its commit) are refused and
+not migrated; for an open one (`intent` or `pending`), `status` and `recover` say so. Settle it before
+upgrading, with the local OKFy commit `b47ec0f2`, not simply with the OKFy that wrote it: up to `66db7640` that one
+fails again on a branch whose name is not ASCII. `b47ec0f2` is the version tested to settle that case.
 
 **When is "not published" a fact?** Not when the receipt is missing: a git process that outlived
 its writer could still move the refs. That child holds the review lock until it exits, so status

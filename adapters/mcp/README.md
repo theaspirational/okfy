@@ -244,6 +244,9 @@ as one commit each, and never committed in place. An unusable value, or `--http`
   `okfy_propose` is not listed and cannot be called, and `okfy_write` refuses a proposal-only
   concept (`E_DIRECT_LANE`) before any effect or record request. The shared descriptions of the
   other tools still mention proposals; file those over an ordinary connection.
+- The optional [usage journal](#usage-journal-v024-opt-in) does not cover plans: no call with a `plan_id`, and none of
+  the `okfy_plan_*` and `okfy_publication_*` tools, writes a row, with `--journal` or without. Other reads on this
+  connection are journaled as usual. A plan neither needs the journal nor is recovered from it.
 - During `okfy_plan_publish` the server sends requests on the same connection, method `host/command`. First
   `{"command": "okfy/publication-ready", "ready": {version, plan_id, ref, old, new, request, steps, core}}`: the
   writer lock is held, everything was checked and the commit exists, but nothing names it. Open a durable
@@ -262,7 +265,9 @@ as one commit each, and never committed in place. An unusable value, or `--http`
 - Server request ids start at 0 and are independent of the client's ids.
 - `okfy_publication_recover(intent)` returns `okfy.publication.recover(bundle, intent)` as it is,
   without a record request; `okfy_publication_status(intent)` returns `okfy.publication.status` and changes
-  nothing. Both are listed on this connection only. Intents of version 1 are refused; settle them before upgrading.
+  nothing. Both are listed on this connection only. Intents of version 1 are refused, not migrated.
+  Settle an open one before upgrading, with the local OKFy commit `b47ec0f2`
+  ([why that one](../../docs/evolutionary-memory.md#publishing-by-git-refs-host)).
 - `okfy_publication_ledger()` says whether the uncommitted end of `meta/memory.jsonl` is only
   complete pending proposal rows. It takes no arguments, changes nothing, returns lengths and
   SHA256 without content, and is listed on this connection only. The answer is

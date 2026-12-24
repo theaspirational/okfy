@@ -1,10 +1,12 @@
-"""Publishing on a branch whose name is not ASCII, and finishing what an older version left there.
+"""Publishing on a branch whose name is not ASCII, and finishing what a simulated ASCII reader left there.
 
     PYTHONPATH=core/src python3 -m unittest adapters/mcp/tests/test_publication_utf8_ref.py
 
 Standard library, git and okfy's core only; every bundle and actor is fictional. `_ref` used to read
 the branch name as ASCII: the ref transaction landed, the check after it raised, and files and index
-stayed old. That writer runs here as its own process, with the old reader put back.
+stayed old. That is simulated here: this version's plan writer runs as its own process with only the old
+reader put back, so its intents have version 2. No older version runs here, and this is no upgrade test:
+an open version 1 intent is refused, and the local commit b47ec0f2 is what settles it.
 """
 import json
 import os
@@ -148,8 +150,9 @@ class Publishing(Case):
                 self.assertEqual(self.rev(), publication._ref(self.bundle, f"refs/heads/{branch}"))
 
 
-class Upgrade(Case):
-    def old_writer(self, call):
+class SimulatedAsciiReader(Case):
+    def ascii_writer(self, call):
+        """This version's writer with `old_ref`, in its own process."""
         attempt = str(uuid.uuid4())
         done = subprocess.run(
             [sys.executable, __file__, "--writer", str(self.base), json.dumps(call), attempt],
@@ -162,7 +165,7 @@ class Upgrade(Case):
             with self.subTest(branch=ascii(branch)):
                 self.provision(branch)
                 old, before, call = self.rev(), self.tree(), self.update("Two.")
-                out, host = self.old_writer(call)
+                out, host = self.ascii_writer(call)
                 # The branch and the epoch moved; worktree and index did not.
                 intent, new = json.loads(host.file.read_text()), self.rev()
                 self.assertEqual((out["effect"], intent["phase"], intent["outcome"]),
@@ -173,7 +176,7 @@ class Upgrade(Case):
                 self.assertEqual(self.rev(publication.EPOCH), intent["epoch"]["new"])
                 self.assertEqual(self.tree(), before)
 
-                # This version, before recovery: it sees what happened and builds nothing on it.
+                # The unpatched reader, before recovery: it sees what happened and builds nothing on it.
                 seen = publication.status(self.bundle, intent)
                 self.assertEqual((seen["outcome"], seen["settlement"]), ("published", "pending"), seen)
                 early = {**call, "text": "Early.", "operation_id": str(uuid.uuid4())}
@@ -202,13 +205,33 @@ class Upgrade(Case):
     def test_ascii_branch_never_needed_it(self):
         self.provision("topic/ascii/nested")
         old, call = self.rev(), self.update("Two.")
-        out, host = self.old_writer(call)
+        out, host = self.ascii_writer(call)
         self.assertEqual((out["outcome"], out["settlement"]), ("published", "settled"), out)
         self.assert_landed_once(call, out["commit"], old)
         tree = self.tree()
         done = publication.recover(self.bundle, json.loads(host.file.read_text()), host=host)
         self.assertEqual((done["settlement"], done["commit"]), ("settled", out["commit"]), done)
         self.assertEqual(self.tree(), tree)
+
+
+class VersionOne(Case):
+    def test_open_intent_is_refused_with_its_reason(self):
+        self.provision("main")
+        out, host = self.write(self.update("Two."))
+        self.assertEqual(out["settlement"], "settled", out)
+        intent = json.loads(host.file.read_text())
+        head, tree = self.rev(), self.tree()
+        for ask in (publication.status, publication.recover):
+            for phase, outcome in (("intent", "unknown"), ("pending", "published")):
+                with self.subTest(ask=ask.__name__, phase=phase), \
+                        self.assertRaisesRegex(ValueError, "version 1.*neither settles nor migrates.*b47ec0f2"):
+                    ask(self.bundle, {**intent, "version": 1, "phase": phase, "outcome": outcome})
+            # Closed, or not a version 1 at all: no advice to settle anything.
+            for other in ({**intent, "version": 1}, {**intent, "version": True, "phase": "intent"},
+                          {**intent, "version": 3, "phase": "intent"}, {}, None):
+                with self.assertRaisesRegex(ValueError, "not a publication intent this version wrote"):
+                    ask(self.bundle, other)
+        self.assertEqual((self.rev(), self.tree()), (head, tree))
 
 
 class ExactRef(Case):

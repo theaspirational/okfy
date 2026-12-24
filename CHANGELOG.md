@@ -22,7 +22,8 @@ reported, so a page its owner later put back stays. If git has pruned the commit
 that; a missing commit alone is held. A publication is refused while a merge is in
 progress, and status says `diverged` when a later commit dropped its receipts. Ordinary direct writes
 are unchanged, and the MCP tools stage plans only on a private host connection (below). This replaces the
-unreleased `host` argument of `write_direct` and `evolution.reorganize`; version 1 intents are refused.
+unreleased `host` argument of `write_direct` and `evolution.reorganize`; version 1 intents are refused,
+not migrated (settle an open one with the local commit `b47ec0f2` first).
 `scripts/publication-harness.py` interrupts real writers to check this. See [evolutionary memory](docs/evolutionary-memory.md#publishing-by-git-refs-host).
 
 ### A private stdio host can publish through `okfy-mcp`

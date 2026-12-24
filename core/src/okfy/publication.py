@@ -784,6 +784,13 @@ def _bind(bundle, intent):
     except (KeyError, TypeError, AttributeError):
         ok = False
     if not ok:
+        if (isinstance(intent, dict) and type(intent.get("version")) is int and intent["version"] == 1
+                and intent.get("phase") in _OUTSTANDING):
+            refuse("this open intent has version 1, from the unreleased per-operation experiment. This OKFy "
+                   "neither settles nor migrates it, and changed nothing. Keep the intent and recover it with "
+                   "the local OKFy commit b47ec0f2, which reads version 1 and is the tested one for a "
+                   "publication left open on a branch whose name is not ASCII. The OKFy that wrote it may "
+                   "fail there again")
         refuse("not a publication intent this version wrote")
     op = PlanOperation(bundle, checked_direct_policy(bundle), intent["operation_id"], {}, probe=False)
     op.request = intent["request"]      # `verify` holds the rows to it

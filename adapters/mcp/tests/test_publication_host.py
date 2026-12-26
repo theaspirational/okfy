@@ -28,7 +28,7 @@ STORED = {"result": {"stored": True}}
 DENIED = {"error": {"code": -32000, "message": "denied"}}
 PLAN_TOOLS = {"okfy_plan_begin", "okfy_plan_publish", "okfy_plan_discard", "okfy_publication_status",
               "okfy_publication_recover", "okfy_publication_ledger", "okfy_publication_salvage",
-              "okfy_publication_reconcile"}
+              "okfy_publication_reconcile", "okfy_publication_rebase"}
 STAGED = {"okfy_write", "okfy_reorganize", "okfy_show", "okfy_links"}
 # `main` with a short time limit; everything else as installed.
 SHORT = ("import sys; from okfy_mcp import publication_host as h; h.RECORD_SECONDS = 1; "
@@ -383,6 +383,47 @@ class Publishing(Host):
             self.assertEqual((out["outcome"], out["recorded"]), ("published", False))
             out = c.call("okfy_publication_recover", intent=intent)
             self.assertEqual((out["outcome"], out["settlement"], c.asked), ("published", "settled", []))
+
+
+class Rewritten(Host):
+    """The branch lost the last published commit: refused until the host, which has settled it, says so."""
+
+    def published(self, client, text):
+        self.staged(client, text=text)
+        call = client.publish()
+        client.ready()
+        for _ in range(2):
+            client.answer("okfy/publication-record", STORED)
+        out = client.result(call)
+        self.assertEqual(out["outcome"], "published", out)
+        return out["commit"]
+
+    def test_publishes_again_after_a_rebase(self):
+        with Client(self.root) as c:
+            self.published(c, "First.")
+            lost = self.published(c, "Second.")
+            epoch, main = (git(self.root, "rev-parse", ref).strip() for ref in ("refs/okfy/epoch", "HEAD"))
+            before = refs(self.root), files(self.root)
+            for args in ((epoch, main), ("0" * 40, main), (epoch, "x"), ("", "")):
+                out = c.call("okfy_publication_rebase", epoch=args[0], main=args[1])
+                self.assertEqual((out["effect"], out["error"]), ("refused", "E_PUBLICATION_REBASE"), out)
+            self.assertEqual((refs(self.root), files(self.root)), before)
+
+            git(self.root, "reset", "-q", "--hard", "HEAD~1")
+            main = git(self.root, "rev-parse", "HEAD").strip()
+            self.assertEqual(c.call("okfy_plan_begin", plan_id=fresh(), actor=ACTOR)["effect"], "uncertain")
+            kept = files(self.root), git(self.root, "ls-files", "-s")
+            self.assertEqual(c.call("okfy_publication_rebase", epoch=epoch, main=lost)["effect"], "refused")
+            out = c.call("okfy_publication_rebase", epoch=epoch, main=main)
+            self.assertEqual(out, {"version": 1, "effect": "rebased", "reason": None})
+            self.assertEqual((files(self.root), git(self.root, "ls-files", "-s")), kept)
+            self.assertEqual(git(self.root, "rev-parse", "HEAD").strip(), main)
+            record = json.loads(git(self.root, "cat-file", "blob", "refs/okfy/epoch"))
+            self.assertEqual((record["epoch"], record["outcome"], record["commit"]), (epoch, "not-published", None))
+            # The same again finds another epoch. The next plan is published on what the branch has now.
+            self.assertEqual(c.call("okfy_publication_rebase", epoch=epoch, main=main)["effect"], "refused")
+            new = self.published(c, "Third.")
+            self.assertEqual(git(self.root, "rev-parse", f"{new}^").strip(), main)
 
 
 class Unanswered(Host):

@@ -553,6 +553,9 @@ branch's **first-parent** history, and a commit that is only reachable is not th
 * *Reset.* After `git reset` to before the last published commit, status is `uncertain` and every
   later host write is refused as `mixed refs`. To undo a memory write, write the earlier text
   again. A reset, and a `git revert` of the whole commit, also take its ledger rows away.
+  A host that keeps every intent and has none open knows that this is a rewritten branch and no cut-off
+  publication: `publication.rebase(bundle, epoch, main)`, with the epoch's object ID and HEAD as the host saw
+  them, puts an epoch that says nothing is published over the old one, and writes go on from the branch as it is.
 * *Second parent.* The same happens when the branch is fast-forwarded to a merge that has the
   published commit as its second parent, as after a pull request merge. Merge the other line
   into this branch instead.

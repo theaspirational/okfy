@@ -683,6 +683,13 @@ def build_server(path: Path, journal: Path | None = None,
             Returns what `okfy.publication.reconcile` returns."""
             return handlers.safe_call(publication.reconcile, target.bundle, expected)
 
+        def okfy_publication_rebase(epoch: str, main: str) -> dict:
+            """For the host, not for a model. Once no publication is outstanding and the branch
+            lacks the last published commit (its history was rewritten): allow publications
+            again. `epoch` and `main` are the object ID of refs/okfy/epoch and HEAD as the
+            host saw them. Changes that one ref. Returns what `okfy.publication.rebase` returns."""
+            return handlers.safe_call(publication.rebase, target.bundle, epoch, main)
+
         mutation_tool()(okfy_plan_begin)
         publication_host.publish_tool(mcp, plans, mutation_result)
         mutation_tool()(okfy_plan_discard)
@@ -691,6 +698,7 @@ def build_server(path: Path, journal: Path | None = None,
         mutation_tool()(okfy_publication_ledger)
         mutation_tool()(okfy_publication_salvage)
         mutation_tool()(okfy_publication_reconcile)
+        mutation_tool()(okfy_publication_rebase)
 
     mcp.okfy_plans = plans
     return mcp

@@ -95,6 +95,10 @@ command was not recorded and names the proposal files that HEAD has and the work
 them. The other tools and their answers are unchanged. See
 [reconciling after an interruption](docs/evolutionary-memory.md#reconciling-after-an-interruption).
 
+`okfy_publication_rebase(epoch, main)`, there too, lets a host publish again after somebody rewrote the
+branch below the last publication: a new epoch takes the place of the one that names the lost commit. Refused while the
+branch has that commit, or when the epoch or HEAD is not what the host names.
+
 On that connection `okfy_plan_begin` and `okfy_plan_publish` answer `E_PUBLICATION_LEDGER_UNREADABLE` instead of
 `E_MEMORY_UNCERTAIN`, with the same five fields and `effect: "uncertain"`, when they stop before the attempt
 only because uncommitted ledger rows cannot be read. Other unclear states keep `E_MEMORY_UNCERTAIN`, and

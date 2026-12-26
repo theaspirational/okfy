@@ -40,6 +40,7 @@ import subprocess
 import stat
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -1341,3 +1342,42 @@ def recover(bundle, intent, host=None):
     except BlockingIOError:
         out = _held(op, intent, "a writer, or a git child that outlived one, still holds the review lock")
     return _record(host, out) if host is not None else out
+
+
+# --- rebase ---------------------------------------------------------------------------------------
+
+def rebase(bundle, epoch, main):
+    """After somebody rewrote the branch below the last publication, or put an older one in its place:
+    let it be published to again. Until then the epoch names a commit the branch lacks, and that looks
+    the same as a publication cut off between its two refs. Only the host can tell them apart, so it
+    calls this when no attempt is outstanding, and names what it saw: the epoch's object ID and HEAD.
+
+    One new epoch over that one, `not-published`, with an attempt nobody has. No commit, branch, file or
+    index entry changes. Never raises; `refused`: nothing was changed. After a lost or `uncertain`
+    answer look at the epoch again. No answer quotes the bundle."""
+    def answer(effect, **more):
+        return {"version": 1, "effect": effect, "reason": None, **more}
+
+    begun = False
+    try:
+        with p.review_lock(bundle, direct=True, wait=False) as lock:
+            ref, last = _branch(bundle), _read_epoch(bundle, _ref(bundle, EPOCH))
+            if _ref(bundle, EPOCH) != epoch or not ref.startswith("refs/heads/") or _ref(bundle, ref) != main:
+                raise Held("the epoch or the branch is not what the host saw")
+            if last["outcome"] != "published" or last["commit"] in git(
+                    bundle, "rev-list", "--first-parent", main).decode("ascii").split():
+                raise Held("the epoch names no commit that the branch lacks")
+            record = {"attempt": str(uuid.uuid4()), "epoch": epoch, "outcome": "not-published", "commit": None}
+            new = run_git(bundle.root, "hash-object", "-w", "--stdin", input=_canonical(record),
+                          capture_output=True, check=True).stdout.decode("ascii").strip()
+            begun = True
+            _transaction(bundle, lock, "okfy rebase", f"update {EPOCH} {new} {epoch}", f"verify {ref} {main}")
+            if _ref(bundle, EPOCH) == new:
+                return answer("rebased")
+            raise Held("another git process or a leftover ref lock is in the way")
+    except Held as exc:
+        reason = str(exc)
+    except Exception as exc:        # its text may quote the bundle
+        reason = f"could not finish ({type(exc).__name__})"
+    return answer("uncertain" if begun else "refused", error="E_PUBLICATION_REBASE", reason=reason,
+                  way_out="read the epoch and the branch again")

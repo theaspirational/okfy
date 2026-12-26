@@ -309,6 +309,11 @@ as one commit each, and never committed in place. An unusable value, or `--http`
   the worktree. It restores none, so a decision about one cannot simply be repeated, and it cannot name a
   proposal that was never committed. Listed on this connection only; no record request. The answer is
   [`okfy.publication.reconcile`](../../docs/evolutionary-memory.md#reconciling-after-an-interruption).
+- `okfy_publication_rebase(epoch, main)` is for a branch whose history was rewritten below the last publication, or
+  that is an older copy: every plan is refused then, because the epoch names a commit the branch lacks. Once
+  no attempt is outstanding the host names the object ID of `refs/okfy/epoch` and HEAD as it saw them, and the
+  epoch is replaced by one that says nothing is published. No commit, branch, file or index entry changes.
+  Listed on this connection only. The answer is `okfy.publication.rebase`: `rebased`, `refused` or `uncertain`.
 - Other calls are answered meanwhile.
 - After cancelling the tool call, or losing the connection, the outcome is **uncertain**: the
   publication may have happened, and neither a result nor the second request is promised. Call

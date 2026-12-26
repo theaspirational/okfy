@@ -6,8 +6,8 @@ class FrontmatterError(ValueError):
     pass
 
 
-class _NoDuplicateLoader(yaml.SafeLoader):
-    """SafeLoader that refuses duplicate mapping keys.
+class _NoDuplicates:
+    """A loader that refuses duplicate mapping keys.
 
     Plain YAML silently keeps the LAST duplicate. The generated pre-commit hook
     cannot run PyYAML — it is `sh` and `okfy` may not be on PATH — so it reads
@@ -39,13 +39,25 @@ def _no_duplicates(loader, node, deep=False):
     return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
 
 
-_NoDuplicateLoader.add_constructor(
-    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-    lambda loader, node: _no_duplicates(loader, node))
+class _Loader(_NoDuplicates, yaml.SafeLoader):
+    pass
 
 
-def parse(text: str) -> tuple[dict, str]:
+class _FastLoader(_NoDuplicates, getattr(yaml, "CSafeLoader", yaml.SafeLoader)):
+    """The same rules over libyaml, where PyYAML has it: about six times as fast."""
+
+
+for _loader in (_Loader, _FastLoader):
+    _loader.add_constructor(
+        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+        lambda loader, node: _no_duplicates(loader, node))
+
+
+def parse(text: str, fast: bool = False) -> tuple[dict, str]:
     """Parse metadata; malformed YAML (including typed scalars) raises FrontmatterError.
+
+    `fast` is for a search, which parses every page and refuses none: `validate` and
+    every writer keep the one parser whose verdicts and messages they always had.
 
     Scalar constructors can raise ValueError rather than yaml.YAMLError. Normalize
     those only at the YAML load boundary; implementation errors still propagate.
@@ -62,7 +74,7 @@ def parse(text: str) -> tuple[dict, str]:
     else:
         body_start = end + len("\n---\n")
     try:
-        meta = yaml.load(text[4:end], Loader=_NoDuplicateLoader)  # noqa: S506
+        meta = yaml.load(text[4:end], Loader=_FastLoader if fast else _Loader)  # noqa: S506
     except FrontmatterError:
         raise  # Preserve duplicate/unhashable-key diagnostics and exception identity.
     except (yaml.YAMLError, ValueError) as e:

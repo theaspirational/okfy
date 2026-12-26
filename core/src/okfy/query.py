@@ -1,11 +1,14 @@
 """Retrieval: lexicon-expanded BM25 over the index (ADR-0013). Accepted lexicon
 rows pin their maps_to concepts first (via: lexicon); BM25 over the expanded
 query fills the rest. Stale concepts stay visible but marked — no demotion."""
-from okfy import lexicon
-from okfy.bm25 import BM25, query_terms, tokenize
-from okfy.bundle import Bundle, Concept
-from okfy.index import load_index, period_value
+from collections.abc import Sequence
+
+from okfy import frontmatter, lexicon
+from okfy.bm25 import BM25, Term, matched, query_terms, tokenize
+from okfy.bundle import Bundle, CommittedBundle, Concept, page_text
+from okfy.index import load_index, period_value, search_entries
 from okfy.validate import external_links
+from okfy.words import excerpt
 
 
 def _hit(c: dict, score: float | None = None) -> dict:
@@ -22,6 +25,20 @@ def _hit(c: dict, score: float | None = None) -> dict:
 
 SORTS = ("relevance", "period", "period_desc")
 E_PERIOD = "E_QUERY_PERIOD"
+E_PREFIX = "E_QUERY_PREFIX"
+E_COMMIT = "E_QUERY_COMMIT"
+
+
+def folder_prefix(value: str | None) -> str:
+    """A `prefix` argument as the start every ID in that folder has: `notes`
+    and `notes/` both mean the folder, so never `notes-old/x`."""
+    if value is None:
+        return ""
+    folder = value.removesuffix("/")
+    if any(part in ("", ".", "..") for part in folder.split("/")):
+        raise ValueError(f"{E_PREFIX}: prefix {value!r} is not a folder of concept IDs "
+                         "— pass the start of the IDs, e.g. notes/ or notes/timeline/")
+    return folder + "/"
 
 
 def period_bound(value: str | None, *, end: bool) -> str | None:
@@ -65,23 +82,28 @@ def _overlaps(c: dict, lo: str | None, hi: str | None) -> bool:
 PAGE_FACT_FIELDS = ("verified_at", "expires")
 
 
-def page_facts(bundle: Bundle, hit: dict) -> dict:
+def page_facts(bundle: Bundle, hit: dict, terms: Sequence[Term] = (), excerpt_chars: int = 0) -> dict:
     """Adds to a hit what a reader weighs before opening the page: `bytes`, the
     size of the concept file, and `verified_at` / `expires` when its
     frontmatter sets them (as RFC3339 UTC where they parse as a date or time,
     else as written). Read from the page, not the index: adding them there
     would move the retrieval fingerprint every recorded eval is pinned to.
-    A page that cannot be read adds nothing."""
+    With `excerpt_chars`, also `excerpt`: the page's own text around the first
+    word of `terms`. A page that cannot be read adds nothing."""
+    raw = bundle.page(hit["id"])
+    if raw is None:
+        return hit
+    hit["bytes"] = len(raw)
+    text = page_text(raw)
+    if excerpt_chars > 0:
+        hit["excerpt"] = excerpt(text, (w for t in terms for w in t.exact),
+                                 (w for t in terms for w in t.near), excerpt_chars)
     try:
-        c = bundle.get(hit["id"])
-        size = c.path.stat().st_size if c is not None else None
-    except Exception:  # unreadable or unparsable page: the hit stays as it was
+        meta, _ = frontmatter.parse(text)
+    except frontmatter.FrontmatterError:
         return hit
-    if c is None:
-        return hit
-    hit["bytes"] = size
     for f in PAGE_FACT_FIELDS:
-        v = c.meta.get(f)
+        v = meta.get(f)
         if v is None or v == "":
             continue
         hit[f] = period_value(v) or str(v)
@@ -142,25 +164,31 @@ def domain_tokens(pool: list[dict], text: str) -> frozenset[str]:
     return frozenset()
 
 
+def _words_of(c: dict) -> set[str]:
+    return {*c["tokens"], *c.get("compounds", ())}
+
+
 def search_pool(pool: list[dict], pins: list[str], text: str, n: int,
-                raw: str | None = None) -> list[dict]:
+                raw: str | None = None, whole_words: bool = False) -> list[dict]:
     """Pinned concepts first (via: lexicon, no score); BM25 over the rest of
     the pool fills the remainder of n. Pins outside the pool are dropped.
     Every hit carries `matched_terms`: the query's terms (stopwords dropped
     unless the whole query is a title or alias in the pool; lexicon
     expansion included) found anywhere in the concept — title,
-    aliases, tags, description or body. `raw` is the user's own query when
-    `text` is its expansion: the whole-query name check compares the words
-    the user typed, not what a lexicon or crosswalk appended."""
+    aliases, tags, description or body — in any form okfy.words knows. `raw`
+    is the user's own query when `text` is its expansion: the whole-query name
+    check compares the words the user typed, not what a lexicon or crosswalk
+    appended."""
     by_id = {c["id"]: c for c in pool}
-    qt = query_terms(text, domain_tokens(pool, text if raw is None else raw))
+    qt = query_terms(text, domain_tokens(pool, text if raw is None else raw), whole_words)
     results = [dict(_hit(by_id[p]), via="lexicon") for p in pins if p in by_id][:n]
     rest = [c for c in pool if c["id"] not in set(pins)]
-    bm = BM25([c["tokens"] for c in rest])
+    bm = BM25([c["tokens"] for c in rest],
+              compounds=[c.get("compounds", []) for c in rest] if whole_words else None)
     results += [_hit(rest[i], round(s, 3))
                 for i, s in bm.search(qt, max(0, n - len(results)))]
     for h in results:
-        h["matched_terms"] = sorted(set(qt) & set(by_id[h["id"]]["tokens"]))
+        h["matched_terms"] = sorted({t.text for t in matched(qt, _words_of(by_id[h["id"]]))})
     return results
 
 
@@ -169,18 +197,32 @@ def query(bundle: Bundle, text: str, type_: str | None = None, tag: str | None =
           include_stale: bool = True, *,
           exclude_type: str | list[str] | tuple[str, ...] | None = None,
           period_from: str | None = None, period_to: str | None = None,
-          sort: str = "relevance") -> dict:
+          sort: str = "relevance", prefix: str | None = None, commit: str | None = None,
+          whole_words: bool = False, excerpt_chars: int = 0) -> dict:
+    """`prefix`: only the concepts of that folder of IDs, which are then the whole
+    corpus for the ranking. `commit`: search that commit of the bundle's repository
+    and not its files. `whole_words`: a query word with separators (rc.4, TASK-123,
+    follow-up) is one word, never its pieces, except that one of letters only also
+    counts its parts, for less. `excerpt_chars`: each hit gets an `excerpt` of
+    at most that many characters of its page. The answer repeats `prefix` and
+    `commit`, so a caller can tell an OKFy that did not know them."""
     if sort not in SORTS:           # refuse before any work is done
         raise ValueError(f"{E_PERIOD}: sort {sort!r} is not one of {', '.join(SORTS)}")
-    pool = filter_pool(load_index(bundle), type_, tag, include_meta, include_stale,
-                       exclude_type=exclude_type, period_from=period_from,
+    folder = folder_prefix(prefix)
+    if commit is not None:
+        bundle = CommittedBundle(bundle.root, commit)
+    pool = filter_pool({"concepts": search_entries(bundle, folder)}, type_, tag, include_meta,
+                       include_stale, exclude_type=exclude_type, period_from=period_from,
                        period_to=period_to)
     eff = lexicon.expand(lexicon.load_rows(bundle) if expand else [], text)
-    hits = search_pool(pool, eff["pins"], eff["expanded_query"], n, raw=text)
+    hits = search_pool(pool, eff["pins"], eff["expanded_query"], n, raw=text, whole_words=whole_words)
+    by_id = {c["id"]: c for c in pool}
     for h in hits:
-        page_facts(bundle, h)
+        page_facts(bundle, h, matched(h["matched_terms"], _words_of(by_id[h["id"]])), excerpt_chars)
     return {"results": sort_hits(hits, sort),
-            "expanded_query": eff["expanded_query"], "notes": eff["notes"]}
+            "expanded_query": eff["expanded_query"], "notes": eff["notes"],
+            **({"prefix": folder} if prefix is not None else {}),
+            **({"commit": commit} if commit is not None else {})}
 
 
 def show(bundle: Bundle, concept_id: str) -> Concept:

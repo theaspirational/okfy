@@ -1,9 +1,12 @@
+import hashlib
 import os
+import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
 
 from okfy import frontmatter
+from okfy.gitenv import run_git
 
 RESERVED_FILES = {"index.md", "log.md"}
 DRAFT_DIR = "drafts"
@@ -73,7 +76,25 @@ class Concept:
     body: str
 
 
+def page_text(raw: bytes) -> str:
+    """A page as every reader sees it: line ends as `\n`; a byte that is not UTF-8 as U+FFFD."""
+    return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _is_concept_path(parts: tuple[str, ...], include_drafts=False, include_proposals=False) -> bool:
+    """Whether the .md file at these path parts below the bundle root holds a concept."""
+    if parts[0] in SKIP_DIRS or parts[0] in RESERVED_DIRS or parts[-1] in RESERVED_FILES:
+        return False
+    if len(parts) == 1 and parts[0] in ROOT_DOC_FILES:
+        return False
+    if parts[0] == DRAFT_DIR and not include_drafts:
+        return False
+    return include_proposals or parts[0] != PROPOSAL_DIR
+
+
 class Bundle:
+    has_cache = True         # `.okfy-cache/index.json` describes these files
+
     def __init__(self, root: Path):
         self.root = Path(root).resolve()
         if not self.root.is_dir():
@@ -81,17 +102,8 @@ class Bundle:
 
     def iter_md_files(self, include_drafts=False, include_proposals=False):
         for p in sorted(self.root.rglob("*.md")):
-            rel = p.relative_to(self.root)
-            parts = rel.parts
-            if parts[0] in SKIP_DIRS or parts[0] in RESERVED_DIRS or p.name in RESERVED_FILES:
-                continue
-            if len(parts) == 1 and p.name in ROOT_DOC_FILES:
-                continue
-            if parts[0] == DRAFT_DIR and not include_drafts:
-                continue
-            if parts[0] == PROPOSAL_DIR and not include_proposals:
-                continue
-            yield p
+            if _is_concept_path(p.relative_to(self.root).parts, include_drafts, include_proposals):
+                yield p
 
     def concept_id(self, path: Path) -> str:
         return path.relative_to(self.root).with_suffix("").as_posix()
@@ -109,12 +121,103 @@ class Bundle:
             return None
         return self.load(p)
 
+    def pages(self, prefix: str = ""):
+        """`(id, bytes)` of every concept file whose ID starts with `prefix`,
+        sorted by path. A file that went away or cannot be read is left out."""
+        for p in self.iter_md_files():
+            cid = self.concept_id(p)
+            if cid.startswith(prefix):
+                raw = self.page(cid)
+                if raw is not None:
+                    yield cid, raw
+
+    def page(self, cid: str) -> bytes | None:
+        try:
+            return (self.root / f"{cid}.md").read_bytes()
+        except OSError:
+            return None
+
     def purpose(self) -> dict:
         c = self.get("meta/purpose")
         return c.meta if c else {}
 
     def plan(self) -> Concept | None:
         return self.get("meta/extraction-plan")
+
+
+class CommittedBundle(Bundle):
+    """The concept pages of one commit of the bundle's repository, whatever its
+    files, index and branches hold now. It gives pages, not files: `page`,
+    `pages`, `get` and what reads through them.
+
+    Only plain files count: a symlink or a submodule in the commit is no page.
+    Raises ValueError E_QUERY_COMMIT when the commit, or a page of it, is not there
+    or not intact: an incomplete answer would look like a complete one."""
+    has_cache = False
+
+    def __init__(self, root: Path, commit: str):
+        super().__init__(root)
+        self.commit = commit
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
+            raise self._refusal(f"{commit!r} is not a full commit ID")
+        kind, _ = self._objects([commit])[commit]
+        if kind != "commit":
+            raise self._refusal(f"{commit} is a {kind}, not a commit")
+        self._oids: dict[str, str] = {}
+        self._read: dict[str, bytes] = {}      # what `pages` already fetched and checked
+        for row in self._git("ls-tree", "-r", "-z", commit).split(b"\0")[:-1]:
+            head, name = row.split(b"\t", 1)
+            mode, _, oid = head.decode("ascii").split(" ")
+            path = os.fsdecode(name)
+            if mode.startswith("100") and path.endswith(".md") and _is_concept_path(tuple(path.split("/"))):
+                self._oids[path.removesuffix(".md")] = oid
+
+    @staticmethod
+    def _refusal(why: str) -> ValueError:
+        return ValueError(f"E_QUERY_COMMIT: {why} — pass the full ID of a commit whose objects this repository has")
+
+    def _git(self, *args, **kw) -> bytes:
+        # No transport: in a partial clone git would ask a remote for an object that is not here.
+        r = run_git(self.root, "--no-replace-objects", *args, capture_output=True,
+                    env={"GIT_ALLOW_PROTOCOL": "", "GIT_OPTIONAL_LOCKS": "0"}, **kw)
+        if r.returncode != 0:
+            raise self._refusal("git could not read it: " + r.stderr.decode("utf-8", "replace").strip()[:200])
+        return r.stdout
+
+    def _objects(self, oids: list[str]) -> dict[str, tuple[str, bytes]]:
+        out = self._git("cat-file", "--batch", "--buffer", input="".join(f"{o}\n" for o in oids).encode())
+        found, at = {}, 0
+        for oid in oids:
+            end = out.find(b"\n", at)
+            head = out[at:end].decode("utf-8", "replace").split(" ")
+            if len(head) != 3 or head[0] != oid:
+                raise self._refusal(f"object {oid} is missing or unreadable")
+            data = out[end + 1:end + 1 + int(head[2])]
+            digest = hashlib.sha1 if len(oid) == 40 else hashlib.sha256
+            # Git prints a loose object without checking it against its name.
+            if digest(f"{head[1]} {len(data)}\0".encode() + data).hexdigest() != oid:
+                raise self._refusal(f"object {oid} is damaged")
+            found[oid] = (head[1], data)
+            at = end + 1 + len(data) + 1
+        return found
+
+    def pages(self, prefix: str = ""):
+        wanted = {cid: self._oids[cid] for cid in sorted(self._oids, key=lambda c: f"{c}.md".split("/"))
+                  if cid.startswith(prefix)}
+        objects = self._objects(sorted(set(wanted.values()))) if wanted else {}
+        self._read.update((oid, data) for oid, (_, data) in objects.items())
+        for cid, oid in wanted.items():
+            yield cid, self._read[oid]
+
+    def page(self, cid: str) -> bytes | None:
+        oid = self._oids.get(cid)
+        if oid is not None and oid not in self._read:
+            self._read[oid] = self._objects([oid])[oid][1]
+        return None if oid is None else self._read[oid]
+
+    def get(self, cid: str) -> Concept | None:
+        raw = self.page(cid)
+        return None if raw is None else Concept(cid, self.root / f"{cid}.md", *frontmatter.parse(page_text(raw)))
 
 
 def listing_paths(bundle, unreadable: list[str]):

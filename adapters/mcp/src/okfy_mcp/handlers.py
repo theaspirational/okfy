@@ -9,6 +9,7 @@ from urllib.parse import unquote
 from okfy import federate, frontmatter, history, memory, preedit as core_preedit
 from okfy import proposals, query as q
 from okfy import passages as core_passages
+from okfy.bundle import CommittedBundle
 from okfy.bundle import listing_paths as _listing_paths
 from okfy.codes import CODES
 from okfy.commands.common import _archetype_for
@@ -51,6 +52,7 @@ E_DIFF_BASE_UNKNOWN = "E_DIFF_BASE_UNKNOWN"
 E_HISTORY_WORKSPACE = "E_HISTORY_WORKSPACE"
 E_CHANGES_WORKSPACE = "E_CHANGES_WORKSPACE"
 E_WRITE_WORKSPACE = "E_WRITE_WORKSPACE"
+E_QUERY_SCOPE_WORKSPACE = "E_QUERY_SCOPE_WORKSPACE"
 
 # v0.27 (A9 follow-up): a refusal reaches a handler's caller ONE OF TWO WAYS
 # — it RAISES (a ValueError/KeyError propagating out of a handler function),
@@ -220,25 +222,18 @@ def _section(text: str, heading: str) -> str:
     return "".join(out)
 
 
-def _bundle_empty_reason(t: Target, text: str, type_: str | None, tag: str | None,
-                         expand: bool, include_stale: bool,
-                         narrowed: bool = False) -> str:
+def _bundle_empty_reason(t: Target, text: str, expand: bool, include_stale: bool,
+                         narrowed: bool, commit: str | None) -> str:
     """Why a bundle-mode query came back with 0 hits, in one of three
-    states — see okfy_query's docstring. `filtered-out` costs one extra
-    cheap query() call (only made when a filter was actually in play);
-    `bundle-empty` and `no-term-matched` cost nothing beyond the index
-    already loaded for the real query."""
-    idx = load_index(t.bundle)
-    if not q.filter_pool(idx, type_=None, tag=None, include_stale=True):
-        return "bundle-empty"
-    filtered = (type_ is not None or tag is not None or not include_stale
-                or narrowed)
-    if filtered:
-        unfiltered = q.query(t.bundle, text, type_=None, tag=None, n=1,
-                             expand=expand, include_stale=True)
-        if unfiltered["results"]:
-            return "filtered-out"
-    return "no-term-matched"
+    states — see okfy_query's docstring. The one extra query() without any
+    filter is made only then."""
+    every = {"n": 1, "expand": expand, "commit": commit}
+    if (narrowed or not include_stale) and q.query(t.bundle, text, **every)["results"]:
+        return "filtered-out"
+    bundle = t.bundle if commit is None else CommittedBundle(t.bundle.root, commit)
+    if any(not cid.startswith("meta/") for cid, _ in bundle.pages()):
+        return "no-term-matched"
+    return "bundle-empty"
 
 
 def surfaced_ids(result: dict) -> list[str]:
@@ -272,7 +267,15 @@ def h_query(t: Target, text: str, type_: str | None = None,
             passage_tokens: int = core_passages.DEFAULT_PASSAGE_TOKENS,
             exclude_type: str | list[str] | None = None,
             period_from: str | None = None, period_to: str | None = None,
-            sort: str = "relevance") -> dict:
+            sort: str = "relevance", prefix: str | None = None,
+            commit: str | None = None, whole_words: bool = False,
+            excerpt_chars: int = 0) -> dict:
+    if t.is_workspace and (prefix is not None or commit is not None):
+        raise ValueError(f"{E_QUERY_SCOPE_WORKSPACE}: prefix and commit name a folder and a "
+                         "version of one bundle — point the server at a member bundle's own path")
+    if passages and commit is not None:
+        raise ValueError(f"{q.E_COMMIT}: passages are read from the files, not from a commit "
+                         "— leave out passages or commit")
     if passages:
         # Refusals first: a workspace, or a budget outside core's range, is
         # raised before any query runs (contract h, b).
@@ -290,7 +293,9 @@ def h_query(t: Target, text: str, type_: str | None = None,
         out = q.query(t.bundle, text, type_=type_, tag=tag, n=n,
                       expand=expand, include_stale=include_stale,
                       exclude_type=exclude_type, period_from=period_from,
-                      period_to=period_to, sort=sort)
+                      period_to=period_to, sort=sort, prefix=prefix,
+                      commit=commit, whole_words=whole_words,
+                      excerpt_chars=excerpt_chars)
         hits = out["results"]
         if hits:
             shown, omitted = render.shape_hits(hits, max_tokens,
@@ -299,9 +304,9 @@ def h_query(t: Target, text: str, type_: str | None = None,
             out["omitted"] = omitted
         else:
             out["omitted"] = []
-            narrowed = bool(exclude_type) or bool(period_from) or bool(period_to)
+            narrowed = any((type_, tag, exclude_type, period_from, period_to, prefix))
             out["empty_reason"] = _bundle_empty_reason(
-                t, text, type_, tag, expand, include_stale, narrowed)
+                t, text, expand, include_stale, narrowed, commit)
             out["way_out"] = (
                 "nothing matched: file okfy_propose(action=\"gap\", "
                 "query=<the user's own words>) so the owner learns what "

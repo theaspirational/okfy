@@ -1,0 +1,253 @@
+"""okfy_query finds Ukrainian word forms, searches one folder or one commit,
+reads `rc.4` as one word on request, and quotes the page around the match."""
+import json
+import math
+import subprocess
+
+import pytest
+
+from okfy.bm25 import BM25, NEAR_WEIGHT, STOPWORDS, query_terms, tokenize
+from okfy.bundle import Bundle
+from okfy.query import query
+from okfy.words import compounds, excerpt, stem
+from okfy_mcp import handlers
+from okfy_mcp.resolve import Target
+from okfy_mcp.server import build_server
+
+
+def page(title="", description="", body="", type_="note", **more) -> str:
+    extra = "".join(f"{k}: {v}\n" for k, v in more.items())
+    return f"---\ntype: {type_}\ntitle: {title!r}\ndescription: {description!r}\n{extra}---\n\n{body}\n"
+
+
+def write(root, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        p = root / f"{name}.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+
+def git(root, *args) -> str:
+    return subprocess.run(["git", "-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                           "-c", "commit.gpgsign=false", *args], check=True, capture_output=True, text=True).stdout.strip()
+
+
+def commit(root) -> str:
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "x")
+    return git(root, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def root(tmp_path):
+    write(tmp_path, {"meta/purpose": page(type_="Purpose"), "meta/corpus": page(type_="CorpusSnapshot")})
+    git(tmp_path, "init", "-q")
+    return tmp_path
+
+
+def bodies(root, **texts: str) -> None:
+    write(root, {f"notes/{k}": page(body=v) for k, v in texts.items()})
+
+
+def ids(root, text, **kw) -> list[str]:
+    return [h["id"].removeprefix("notes/") for h in query(Bundle(root), text, **kw)["results"]]
+
+
+# ------------------------------------------------------------ word forms
+@pytest.mark.parametrize("asked", ["пам'ять", "ПАМ’ЯТІ", "памʼять", "пам`ять", "память"])
+def test_an_apostrophe_is_part_of_the_word_whichever_mark_it_is(root, asked):
+    bodies(root, a="Пам'ять", b="памʼяті", c="пам’яттю", split="пам ять яті", other="пам’ятник")
+    assert sorted(ids(root, asked)) == ["a", "b", "c"]
+
+
+def test_endings_match_both_ways_and_look_alikes_do_not(root):
+    forms = ["ціна", "ціни", "ціні", "ціну", "ціною", "цін", "цінам", "цінами", "цінах"]
+    others = ["цінність", "оцінка", "цінник", "ціль", "рука", "річка"]
+    bodies(root, **{f"w{i}": w for i, w in enumerate(forms + others)})
+    for asked in forms:
+        assert sorted(ids(root, asked, n=50)) == sorted(f"w{i}" for i in range(len(forms)))
+    for asked in ("підпис", "місток", "як"):
+        assert ids(root, asked) == []
+
+
+@pytest.mark.parametrize("one, other", [("стіл", "столу"), ("книга", "книзі"), ("зв'язок", "зв’язку"), ("піч", "печі")])
+def test_a_spelling_alternation_is_found_below_the_exact_form_in_both_directions(root, one, other):
+    bodies(root, a=one, b=other, c="столику книжка печиво")
+    assert ids(root, one) == ["a", "b"]
+    assert ids(root, other) == ["b", "a"]
+    out = query(Bundle(root), one)["results"]
+    assert out[1]["score"] / out[0]["score"] == pytest.approx(NEAR_WEIGHT, abs=2e-3)
+
+
+def test_several_forms_of_one_word_are_one_term(root):
+    bodies(root, a="ціна запису", b="запис")
+    assert query(Bundle(root), "ціна ціни ціну")["results"] == query(Bundle(root), "ціна")["results"]
+
+
+def test_other_languages_and_identifiers_match_exactly_as_before(root):
+    for word in ("releases", "rc", "don", "жыў", "ёлка", "так", "task1"):
+        assert stem(word) == word
+    assert tokenize("Don't `quote' rc.4 O’Neil") == ["don", "t", "quote", "rc", "4", "o", "neil"]
+    bodies(root, a="release rc.4 TASK-7", b="releases rc.5")
+    assert ids(root, "release") == ["a"]
+    assert ids(root, "rc.4") == ["a", "b"]             # by its pieces, as ever, without whole_words
+
+
+def test_the_score_of_english_is_plain_bm25():
+    docs = [["price", "list", "price"], ["price"], ["other", "words", "here", "now"]]
+    average = sum(map(len, docs)) / 3
+    def expected(f, length):
+        return math.log(1 + 1.5 / 2.5) * f * 2.5 / (f + 1.5 * (0.25 + 0.75 * length / average))
+    found = dict(BM25(docs).search(["price"]))
+    assert found == {0: pytest.approx(expected(2, 3)), 1: pytest.approx(expected(1, 1))}
+
+
+# ------------------------------------------------------------ whole words
+def test_whole_words_keeps_versions_ids_and_paths_whole(root):
+    bodies(root, exact="v0.32.0-rc.4 TASK-123 notes/team/search.md issue_27", parts="v0 32 0 rc 4 task 123 notes team search issue 27",
+           near="v0.32.0-rc.40 TASK-1234 OTHER-123 TASK-123.4 rc.4.0 notes/team/searching issue_279")
+    for asked in ("rc.4", "RC.4", "v0.32.0-rc.4", "task-123", "notes/team/search", "search.md", "issue_27"):
+        assert ids(root, asked, whole_words=True) == ["exact"], asked
+    assert ids(root, "rc.7", whole_words=True) == []
+    assert ids(root, "rc.7") != []
+
+
+def test_a_compound_of_letters_also_matches_by_its_parts_for_less(root):
+    bodies(root, whole="follow-up", parts="follow up", one="follow", none="unfollow upper")
+    assert ids(root, "follow-up", whole_words=True) == ["whole", "parts", "one"]
+    bodies(root, whole="веб-сервер", parts="веб-сервера", one="сервером", none="серветка")
+    assert ids(root, "веб-сервер", whole_words=True) == ["whole", "parts", "one"]
+    # A plain word is found inside a compound; a stopword is no part.
+    assert sorted(ids(root, "сервер", whole_words=True)) == ["one", "parts", "whole"]
+    assert "on" in STOPWORDS
+    bodies(root, whole="on-call", parts="call", one="on", none="x")
+    assert ids(root, "on-call", whole_words=True) == ["whole", "parts"]
+
+
+@pytest.mark.parametrize("asked", ["2026-12-15", "2026-12"])
+def test_a_day_or_month_finds_timestamps_and_the_period_of_a_record(root, asked):
+    stamp = "2026-12-15T10:00:00Z"
+    write(root, {"notes/record": page(type_="timeline", body="Earlier.", period_start=stamp),
+                 "notes/late": page(type_="timeline", body="Later.", period_end="'2026-12-15T22:30:01.123+02:00'"),
+                 "notes/other": page(type_="timeline", body="Other.", period_start="2025-12-15T10:00:00Z")})
+    bodies(root, text=f"`{stamp}`", end=f"{stamp}. Next.", no="2026-12-150 task-2026-12-15 2026-12-15T10x 2026-12-32T10:00:00Z "
+           f"{stamp}extra {stamp}.4 2026-12-15T26:00:00Z")
+    assert sorted(ids(root, asked, whole_words=True)) == ["end", "late", "record", "text"]
+
+
+def test_compounds_are_kept_beside_the_tokens():
+    assert compounds("Plain words only.") == []
+    assert compounds("see notes/a-b.md") == ["a-b", "a-b.md", "notes/a-b", "notes/a-b.md"]
+    assert compounds("x" * 300_000 + " а" * 1000) == []         # at once, not by backtracking
+    assert query_terms("rc.4 rc.4 the plan", whole_words=True) == ["rc.4", "plan"]
+    assert query_terms("rc.4 the plan") == ["rc", "4", "plan"]
+
+
+# ------------------------------------------------------------ folder
+def test_prefix_searches_one_folder_ranked_on_its_own(root):
+    write(root, {"notes/a": page(body="garden"), "notes/team/b": page(body="garden"),
+                 "notes-old/c": page(body="garden"), "core/d": page(body="garden")})
+    b = Bundle(root)
+    assert ids(root, "garden", prefix="notes/") == ["a", "team/b"]
+    out = query(b, "garden", prefix="notes")
+    assert out["prefix"] == "notes/" and "commit" not in out
+    assert out["results"] == query(b, "garden", prefix="notes/")["results"]
+    assert ids(root, "garden", prefix="notes/team/") == ["team/b"]
+    # The other folders do not weigh in: two documents, both hold the word.
+    assert out["results"][0]["score"] == round(math.log(1 + 0.5 / 2.5), 3)
+    assert "prefix" not in query(b, "garden")
+    for bad in ("", "/", "/notes", "notes//a", "../x", "notes/./a"):
+        with pytest.raises(ValueError, match="E_QUERY_PREFIX"):
+            query(b, "garden", prefix=bad)
+    assert handlers.h_query(Target(root), "garden", prefix="none/")["empty_reason"] == "filtered-out"
+    assert handlers.h_query(Target(root), "nowhere", prefix="notes/")["empty_reason"] == "no-term-matched"
+
+
+# ------------------------------------------------------------ commit
+def test_commit_searches_that_version_and_nothing_else(root):
+    bodies(root, a="first garden", b="gone")
+    (root / "notes/link.md").symlink_to(root / "meta/purpose.md")
+    v1 = commit(root)
+    bodies(root, a="second garden")
+    (root / "notes/b.md").unlink()
+    v2 = commit(root)
+    bodies(root, a="draft", c="garden draft")
+    git(root, "add", "notes/c.md")
+    b = Bundle(root)
+    for version, word, body in ((v1, "first", "gone"), (v2, "second", None)):
+        out = query(b, "garden", commit=version, excerpt_chars=500)
+        assert out["commit"] == version
+        assert [h["id"] for h in out["results"]] == ["notes/a"]
+        assert f"\n{word} garden\n" in out["results"][0]["excerpt"]
+        assert out["results"][0]["bytes"] == int(git(root, "cat-file", "-s", f"{version}:notes/a.md"))
+        assert [h["id"] for h in query(b, "gone", commit=version)["results"]] == (["notes/b"] if body else [])
+    assert ids(root, "draft") == ["a", "c"]
+    assert query(b, "draft", commit=v2)["results"] == []
+    assert handlers.h_query(Target(root), "draft", commit=v2)["empty_reason"] == "no-term-matched"
+
+
+def test_a_commit_that_cannot_be_read_whole_is_refused_not_answered(root):
+    bodies(root, a="first garden", b="other")
+    v1 = commit(root)
+    t = Target(root)
+    git(root, "tag", "-a", "-m", "t", "v", v1)
+    for bad in ("main", "HEAD", v1[:12], v1.upper(), "f" * 40, git(root, "rev-parse", "v"), git(root, "rev-parse", f"{v1}^{{tree}}")):
+        assert handlers.safe_call(handlers.h_query, t, "garden", commit=bad)["error"] == "E_QUERY_COMMIT", bad
+    assert handlers.safe_call(handlers.h_query, t, "garden", commit=v1, passages=True)["error"] == "E_QUERY_COMMIT"
+    oid = git(root, "rev-parse", f"{v1}:notes/b.md")
+    path = root / ".git/objects" / oid[:2] / oid[2:]
+    other = git(root, "rev-parse", f"{v1}:notes/a.md")
+    whole = path.read_bytes()
+    path.chmod(0o600)
+    for damage in (whole[:8], (root / ".git/objects" / other[:2] / other[2:]).read_bytes(), None):
+        path.write_bytes(damage) if damage else path.unlink()
+        out = handlers.safe_call(handlers.h_query, t, "garden", commit=v1)
+        assert out["error"] == "E_QUERY_COMMIT" and "results" not in out
+    path.write_bytes(whole)
+    assert [h["id"] for h in handlers.h_query(t, "garden", commit=v1)["results"]] == ["notes/a"]
+
+
+# ------------------------------------------------------------ pages and excerpts
+def test_a_page_that_does_not_parse_is_found_by_its_text_and_hides_no_other(root):
+    bodies(root, good="garden")
+    write(root, {"notes/bare": "garden without frontmatter", "notes/broken": "---\ntitle: [\n---\ngarden",
+                 "notes/shape": "---\ntype: [a]\naliases: 5\n---\ngarden"})
+    (root / "notes/bytes.md").write_bytes(b"\xffgarden \xfe garden")
+    v = commit(root)
+    for more in ({}, {"commit": v}, {"exclude_type": ["timeline"]}):
+        assert sorted(ids(root, "garden", **more)) == ["bare", "broken", "bytes", "good", "shape"]
+
+
+def test_excerpt_is_the_page_around_the_match(root):
+    text = "notorchid x " * 70 + "left Orchid right " + "petals " * 80
+    assert excerpt(text, ["orchid"], [], 40) == text[text.index("Orchid") - 17:][:40]
+    assert excerpt("short", ["none"], [], 40) == "short"
+    # An exact match before a guess, and the shown fields before the rest of the frontmatter.
+    assert "стіл" in excerpt("столу " * 30 + "стіл " + "x " * 60, ["стіл"], ["столу"], 20)
+    long = page(title="Orchid house", body="x " * 300, evidence="orchid")
+    assert "title: 'Orchid" in excerpt(long.replace("type: note\n", "type: note\nref: orchid " + "y " * 100 + "\n"), ["orchid"], [], 60)
+    bodies(root, a=text)
+    hit = query(Bundle(root), "orchid", excerpt_chars=40)["results"][0]
+    assert "left Orchid right" in hit["excerpt"] and len(hit["excerpt"]) == 40
+    assert "excerpt" not in query(Bundle(root), "orchid")["results"][0]
+
+
+@pytest.mark.anyio
+async def test_the_tool_offers_the_new_arguments_and_all_are_optional(root):
+    write(root, {"notes/a": page(body="Пам’ять rc.4"), "core/b": page(body="пам'ять")})
+    v = commit(root)
+    server = build_server(root)
+    tool = next(t for t in await server.list_tools() if t.name == "okfy_query")
+    assert tool.inputSchema["required"] == ["text"]
+    assert {"prefix", "commit", "whole_words", "excerpt_chars"} <= tool.inputSchema["properties"].keys()
+    answer = await server.call_tool("okfy_query", {"text": "пам'яттю rc.4", "prefix": "notes/", "commit": v,
+                                                    "whole_words": True, "excerpt_chars": 100})
+    out = json.loads(answer[0].text)
+    assert [h["id"] for h in out["results"]] == ["notes/a"]
+    assert (out["prefix"], out["commit"]) == ("notes/", v)
+    assert out["results"][0]["matched"]["terms"] == ["rc.4", "памяттю"]
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"

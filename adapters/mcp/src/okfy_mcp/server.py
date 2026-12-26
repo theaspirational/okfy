@@ -143,7 +143,9 @@ def build_server(path: Path, journal: Path | None = None,
                    passage_tokens: int = DEFAULT_PASSAGE_TOKENS,
                    exclude_type: list[str] | None = None,
                    period_from: str | None = None, period_to: str | None = None,
-                   sort: str = "relevance") -> dict:
+                   sort: str = "relevance", prefix: str | None = None,
+                   commit: str | None = None, whole_words: bool = False,
+                   excerpt_chars: int = 0) -> dict:
         """Search this OKFy bundle/workspace. Returns ranked snippets
         (id, type, title, description, score) plus expanded_query + notes.
         On a workspace, results are federated: grouped by role
@@ -214,7 +216,23 @@ def build_server(path: Path, journal: Path | None = None,
         its concept file, and verified_at / expires when the page's
         frontmatter sets them (as UTC timestamps where they parse as a date
         or time, else as written), so a reader can tell a long or stale page
-        before opening it."""
+        before opening it.
+
+        A Ukrainian word also matches its other forms (common endings, and at
+        less weight a changed vowel or consonant: стіл/столу), and an
+        apostrophe inside it may be any of the usual marks. Not every form is
+        covered. Other languages match exactly.
+
+        Scope (bundle mode only; a workspace refuses prefix and commit).
+        prefix searches one folder of concept IDs, e.g. notes/, ranked as if
+        it were the whole bundle. commit (a full commit ID) searches the pages
+        of that commit of the bundle's repository, not the files; a commit or
+        page git cannot give whole is refused with E_QUERY_COMMIT. The answer
+        repeats prefix and commit as they were applied. whole_words=true reads
+        a query word with separators (rc.4, TASK-123, follow-up) as one word
+        that a page must hold whole; one of letters only also matches by its
+        parts, for less. excerpt_chars=N gives each hit `excerpt`: at most N
+        characters of its page around the match, outside max_tokens."""
         out = handlers.safe_call(handlers.h_query, target, text, type_=type,
                                  tag=tag, n=n, expand=expand,
                                  include_stale=include_stale,
@@ -222,7 +240,8 @@ def build_server(path: Path, journal: Path | None = None,
                                  passages=passages, passage_tokens=passage_tokens,
                                  exclude_type=exclude_type,
                                  period_from=period_from, period_to=period_to,
-                                 sort=sort)
+                                 sort=sort, prefix=prefix, commit=commit,
+                                 whole_words=whole_words, excerpt_chars=excerpt_chars)
         if jrnl is not None and "error" not in out:
             top_ids = handlers.surfaced_ids(out)
             jrnl.write("query", query_sha256=query_sha256(text),

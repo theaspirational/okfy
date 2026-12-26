@@ -1,10 +1,13 @@
 import datetime
 import hashlib
 import json
+import sys
 
+from okfy import frontmatter
 from okfy.bm25 import tokenize
-from okfy.bundle import CACHE_DIR, Bundle, Concept
+from okfy.bundle import CACHE_DIR, Bundle, Concept, page_text
 from okfy.validate import LINK_RE, resolve_link
+from okfy.words import compounds
 
 FIELD_WEIGHTS = {"title": 3, "aliases": 3, "tags": 2, "description": 2, "body": 1}
 # @2: entries may carry period_start / period_end (timeline concepts). A cache
@@ -35,18 +38,17 @@ def period_value(v) -> str | None:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def concept_tokens(c: Concept) -> list[str]:
-    fields = {
-        "title": str(c.meta.get("title", "")),
-        "aliases": " ".join(map(str, c.meta.get("aliases") or [])),
-        "tags": " ".join(map(str, c.meta.get("tags") or [])),
-        "description": str(c.meta.get("description", "")),
-        "body": c.body,
-    }
+def _weighted(c: Concept, words_of) -> list[str]:
+    def joined(v) -> str:
+        return " ".join(map(str, v)) if isinstance(v, (list, tuple)) else str(v or "")
     out: list[str] = []
     for name, weight in FIELD_WEIGHTS.items():
-        out.extend(tokenize(fields[name]) * weight)
+        out.extend(words_of(c.body if name == "body" else joined(c.meta.get(name))) * weight)
     return out
+
+
+def concept_tokens(c: Concept) -> list[str]:
+    return _weighted(c, tokenize)
 
 
 def concept_links(bundle: Bundle, c: Concept) -> list[str]:
@@ -93,29 +95,35 @@ def retrieval_digest(idx: dict) -> str:
                            if not str(c.get("id", "")).startswith("meta/")])
 
 
+def _entry(c: Concept, links: list[str]) -> dict:
+    e = {
+        "id": c.id,
+        "type": c.meta.get("type"),
+        "title": c.meta.get("title", ""),
+        "description": c.meta.get("description", ""),
+        "tags": c.meta.get("tags") or [],
+        "aliases": c.meta.get("aliases") or [],
+        "links": links,
+        "tokens": concept_tokens(c),
+    }
+    if c.meta.get("stale"):        # absent when not stale; readers .get()
+        e["stale"] = True          # so pre-v0.5 indexes still load
+        e["stale_reason"] = str(c.meta.get("stale_reason") or "")
+    whole = _weighted(c, compounds)
+    for f in PERIOD_FIELDS:        # absent unless the concept names a
+        v = period_value(c.meta.get(f))  # period, so other entries and
+        if v is not None:               # their digests stay unchanged
+            e[f] = v
+            whole += [v[:10], v[:7]]    # a day or a month asked for by name
+    if whole:                      # absent when the page has none
+        e["compounds"] = whole
+    return e
+
+
 def build_index(bundle: Bundle) -> dict:
     """The deterministic index. `iter_md_files` yields sorted paths, so the same
     bundle bytes always produce the same payload and the same digest."""
-    concepts = []
-    for c in bundle.concepts():
-        e = {
-            "id": c.id,
-            "type": c.meta.get("type"),
-            "title": c.meta.get("title", ""),
-            "description": c.meta.get("description", ""),
-            "tags": c.meta.get("tags") or [],
-            "aliases": c.meta.get("aliases") or [],
-            "links": concept_links(bundle, c),
-            "tokens": concept_tokens(c),
-        }
-        if c.meta.get("stale"):        # absent when not stale; readers .get()
-            e["stale"] = True          # so pre-v0.5 indexes still load
-            e["stale_reason"] = str(c.meta.get("stale_reason") or "")
-        for f in PERIOD_FIELDS:        # absent unless the concept names a
-            v = period_value(c.meta.get(f))  # period, so other entries and
-            if v is not None:               # their digests stay unchanged
-                e[f] = v
-        concepts.append(e)
+    concepts = [_entry(c, concept_links(bundle, c)) for c in bundle.concepts()]
     return {"schema": INDEX_SCHEMA,
             "source_fingerprint": source_fingerprint(bundle),
             "content_fingerprint": content_digest(concepts),
@@ -227,3 +235,39 @@ def load_index(bundle: Bundle) -> dict:
     if state == "usable":
         return cached
     return build_index(bundle)
+
+
+# The entries of the last search, by the digest of their page's bytes: a search
+# after a write or at another commit parses only the pages that changed.
+_searched: dict[bytes, dict] = {}
+
+
+def search_entries(bundle: Bundle, prefix: str = "") -> list[dict]:
+    """What a search ranks: the index entries of the pages below `prefix`,
+    without `links`. A usable cache is read; else the pages are, and one whose
+    frontmatter does not parse, or has a type, tags or aliases of another shape,
+    is found by its text (`okfy validate` names it): one bad page must not take
+    the search of all others away."""
+    global _searched
+    state, cached = cache_state(bundle) if bundle.has_cache else ("missing", None)
+    if state == "usable":
+        return [c for c in cached["concepts"] if c["id"].startswith(prefix)]
+    used, out = {}, []
+    for cid, raw in bundle.pages(prefix):
+        key = hashlib.sha256(raw).digest()
+        e = _searched.get(key) or used.get(key)
+        if e is None:
+            text = page_text(raw)
+            try:
+                meta, body = frontmatter.parse(text, fast=True)
+            except frontmatter.FrontmatterError:
+                meta, body = {}, text
+            if not isinstance(meta.get("type") or "", str) or any(
+                    not isinstance(meta.get(f) or [], list) for f in ("tags", "aliases")):
+                meta, body = {}, text
+            e = _entry(Concept(cid, bundle.root / f"{cid}.md", meta, body), [])
+            e["tokens"] = [sys.intern(t) for t in e["tokens"]]
+        used[key] = e
+        out.append({**e, "id": cid})
+    _searched = used
+    return out

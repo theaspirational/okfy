@@ -923,6 +923,30 @@ CODES: dict[str, dict] = {
                   "2026-12-16T14:15:02Z), and sort relevance, period or "
                   "period_desc",
     },
+    "E_QUERY_PREFIX": {
+        "kind": "error",
+        "summary": "`okfy_query` was given a prefix that is not a folder of "
+                   "concept IDs (empty, or with an empty, `.` or `..` segment)",
+        "way_out": "pass the start of the IDs, e.g. notes/ or "
+                  "notes/timeline/, or leave prefix out to search everything",
+    },
+    "E_QUERY_COMMIT": {
+        "kind": "error",
+        "summary": "`okfy_query` was given a commit that is not a full commit "
+                   "ID, that the bundle's repository does not hold whole, or "
+                   "together with passages",
+        "way_out": "pass the full ID of a commit whose objects the repository "
+                  "has, without passages, or leave commit out to search the "
+                  "files",
+    },
+    "E_QUERY_SCOPE_WORKSPACE": {
+        "kind": "error",
+        "summary": "`okfy_query` was given a prefix or a commit on a "
+                   "workspace, which has several bundles and no one folder "
+                   "or history",
+        "way_out": "point the server at a member bundle's own path, or query "
+                  "the workspace without prefix and commit",
+    },
     "E_DIFF_PARTIAL_LISTING": {
         "kind": "error",
         "summary": "manifest-mode `okfy diff`/`okfy snapshot` could not fully list the corpus (an unreadable path, or an empty new listing against a non-empty old one)",

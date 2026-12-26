@@ -39,7 +39,7 @@ FINGERPRINT_SCHEMA = "okfy-retrieval@3"
 # `tool_version`, which was both too coarse and too broad: a patch touching the
 # CLI help text invalidated every recorded eval, while a change to ranking inside
 # an unchanged version would not have been noticed at all.
-RETRIEVAL_MODULES = ("bm25.py", "index.py", "lexicon.py", "query.py")
+RETRIEVAL_MODULES = ("bm25.py", "index.py", "lexicon.py", "query.py", "words.py")
 # The lexicon fields expand() reads. Everything else in a row is documentation.
 EXPANSION_FIELDS = ("term", "status", "maps_to", "canonical_terms")
 

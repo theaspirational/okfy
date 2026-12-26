@@ -5,6 +5,26 @@ their history is not something this file can verify.
 
 ## Unreleased
 
+### A search knows Ukrainian word forms, and can be limited to a folder or a commit
+
+Every search now matches the common noun and adjective endings of a Ukrainian word, a changed vowel or consonant
+(`рік` / `року`) at 0.4 of an exact match, and any apostrophe mark inside it, in the query and in the pages. The rules
+are in the new module `okfy.words`; a word of any other alphabet matches exactly itself, with the same score as
+before. Passages count the same forms.
+
+`okfy_query` takes four optional arguments: `prefix` (one folder of concept IDs, ranked on its own), `commit` (the
+pages of one commit read from git, each checked against its name, instead of the files), `whole_words` (`rc.4`,
+`TASK-123` or a date is one word) and `excerpt_chars` (an `excerpt` of the page around the match). The answer repeats
+`prefix` and `commit`. New refusals: `E_QUERY_PREFIX`, `E_QUERY_COMMIT`, `E_QUERY_SCOPE_WORKSPACE`. See
+[the adapter's README](adapters/mcp/README.md#scope-and-words-of-a-search).
+
+A page whose frontmatter does not parse is found by its text and no longer fails every search of the bundle.
+Repeated searches in one process parse only the pages that changed.
+
+The index schema is now `okfy-index@3` (`пам'ять` is one token; entries may carry `compounds`), and `words.py` counts
+as retrieval code. An index cache written before is not used until `okfy package` or `okfy index` runs again; until
+then a search builds the index in memory. Recorded evals become stale, as after every change of ranking.
+
 ### A memory plan can be published by Git refs as one commit, with a read-only status
 
 `okfy.plan.Plan` applies an ordered list of direct writes, moves, merges and deletes in a private clone, with

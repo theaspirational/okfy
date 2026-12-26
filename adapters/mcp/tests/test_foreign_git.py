@@ -165,6 +165,22 @@ class ForeignGit(test_plan.Case):
         self.lock.write_bytes(publication._INDEX_LOCK_TEXT)
         self.assertEqual(self.publish()["settlement"], "settled")
 
+    def test_a_writer_killed_while_it_makes_the_lock_leaves_none_that_passes_for_a_gits(self):
+        class Killed(BaseException):
+            pass
+        cut = mock.patch.object(publication.os, "write", side_effect=Killed)
+        with mock.patch.object(publication, "INDEX_LOCK_WAIT", 0.2):
+            with cut, self.assertRaises(Killed):
+                publication._take_index_lock(self.bundle, "refs/heads/main")
+            self.assertEqual(self.publish()["settlement"], "settled")
+
+    def test_a_file_system_without_hard_links_has_the_same_lock(self):
+        with mock.patch.object(publication.os, "link", side_effect=PermissionError), \
+                mock.patch.object(publication, "INDEX_LOCK_WAIT", 0.2):
+            self.assertEqual(self.publish()["settlement"], "settled")
+            self.lock.touch()
+            self.assertEqual(self.publish(text="Later.")["outcome"], "not-published")
+
     def test_two_writers_at_once_publish_one_after_the_other_or_not_at_all(self):
         """The second plan was staged on a commit that is not the branch's any more: it is refused
         whole, and staged again it lands. Nothing of the first or of a person is lost."""

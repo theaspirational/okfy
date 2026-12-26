@@ -467,22 +467,41 @@ def _take_index_lock(bundle, ref):
         lock.unlink()
     move_dead_locks(bundle.root / ".git", _lock_names(ref))
     deadline = time.monotonic() + INDEX_LOCK_WAIT
-    while True:
-        try:
-            fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-            break
-        except FileExistsError:
-            if time.monotonic() > deadline:
-                return False
-            time.sleep(0.05)
-        except OSError:
-            return False
     try:
-        os.write(fd, _INDEX_LOCK_TEXT)      # at once: a git's own lock can be empty, too
+        with tempfile.TemporaryDirectory(dir=index_path(bundle).parent) as tmp:
+            text = f"{tmp}/index.lock"
+            _write_lock(text)
+            while True:
+                try:
+                    # Linked, not made in place: a kill or a power cut may leave no lock without the
+                    # text, which would pass for a git's and stay for good in a container.
+                    os.link(text, lock)
+                    return True
+                except FileExistsError:
+                    pass
+                except OSError:             # a file system without hard links
+                    if _write_lock(lock):
+                        return True
+                if time.monotonic() > deadline:
+                    return False
+                time.sleep(0.05)
+    except OSError:
+        return False
+
+
+def _write_lock(path):
+    """Whether it was free; raises when it cannot be written, and then leaves nothing."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:
+        return False
+    try:
+        os.write(fd, _INDEX_LOCK_TEXT)
+        os.fsync(fd)
         return True
     except OSError:                         # a full disk
-        lock.unlink()
-        return False
+        os.unlink(path)
+        raise
     finally:
         os.close(fd)
 

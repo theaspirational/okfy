@@ -57,7 +57,8 @@ not migrated (settle an open one with the local commit `b47ec0f2` first).
 now a person's `git commit` in that moment committed the old index and silently took the published pages and receipts
 back. While another git holds the lock nothing is published, and the plan can be staged again. Pending
 proposals that somebody staged (`git add -A`) no longer refuse every publication: they stay staged after the
-published rows.
+published rows. OKFy's own lock appears whole, with its text in it: a process killed while it made the lock, or a power cut,
+used to be able to leave an empty one that passed for a git's.
 
 A git that is killed leaves `index.lock` or a ref's `.lock`, and until now every publication waited until somebody
 removed it. On Linux `publish` and `recover` now move such a lock to `.git/okfy-dead-locks/` once

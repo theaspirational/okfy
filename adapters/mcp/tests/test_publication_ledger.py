@@ -628,9 +628,9 @@ class Salvage(SalvageFixture):
                 self.assertEqual((self.git("for-each-ref"), self.log.read_bytes()), (refs, bad))
         self.log.write_bytes(live)
         self.git("add", "log.md")
-        self.assertNotIn(self.publish().get("effect"), ("committed",))
-        self.git("reset", "-q")
-        self.assertEqual(self.publish()["settlement"], "settled")
+        self.assertEqual(self.publish()["settlement"], "settled")       # the very lines the commit takes along
+        self.assertEqual(self.log.read_bytes().count(line), 1)
+        self.assertEqual(self.git("diff", "HEAD", "--name-only", "--", "log.md"), b"")
 
     def test_drafts_and_line_ends(self):
         """A draft in the log stays, and so does a committed last line without its LF."""

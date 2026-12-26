@@ -16,6 +16,9 @@ What is new, and why git or OKFy does not already do it:
   parent could still land. Moving the epoch makes its precondition false for
   good, which is the only way "not published" becomes a fact. It holds the last
   attempt only, is replaced each time and is not a journal;
+* git's own `index.lock`, held from before the refs move until the index has followed them (`_index_held`).
+  A person's `git commit` in between would commit the old index on top of the new commit, and so
+  silently take every published page back. git offers no way to hold it across commands;
 * the prefix rule for `meta/memory.jsonl` and `log.md`, whose uncommitted later
   rows must survive a refresh (git would call the file dirty and stop). Pending
   proposal rows are never part of the commit: they follow it in the live file;
@@ -32,15 +35,18 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import subprocess
 import stat
 import tempfile
+import time
 from dataclasses import dataclass
 from typing import Protocol
 
 from okfy import frontmatter, memory, proposals as p
 from okfy.actor import utc_now
 from okfy.bundle import PROPOSAL_DIR
+from okfy.deadlocks import move_dead_locks
 from okfy.evolution import (REVIEW_SEQ_TRAILER, Operation, ReceiptConflict, _check_retirement, _rows,
                             active_docs, blob, digest, fragment_problem, git, head, links_to,
                             only_proposals, only_salvaged, pending_rows, refuse, regular_path,
@@ -346,13 +352,25 @@ def _file_plan(bundle, intent, rel, main):
     return "diverged", None
 
 
+def _staged_tail(bundle, rel, rev):
+    """What is staged of the ledger or the log after their text at `rev`: whole lines somebody added
+    (`git add -A` beside pending proposals), b"" when nothing is. None: something else is staged."""
+    entry, committed = _index_entry(bundle, rel), _tree_entry(bundle, rev, rel)
+    if entry == committed:
+        return b""
+    if rel not in (LOG, memory.MEMORY_FILE) or not committed or entry in (None, "unmerged") or entry[0] != committed[0]:
+        return None
+    staged, text = (git(bundle, "cat-file", "blob", oid) for _, oid in (entry, committed))
+    return staged[len(text):] if staged.startswith(text) and (not text or text.endswith(b"\n")) and staged.endswith(b"\n") else None
+
+
 def _index_state(bundle, intent, rel, main):
     new, entry = _tree_entry(bundle, intent["new"], rel), _index_entry(bundle, rel)
-    if entry == _tree_entry(bundle, main, rel):
+    if entry == _tree_entry(bundle, main, rel) or _staged_tail(bundle, rel, main) is not None:
         return "new"
     if _tree_entry(bundle, main, rel) != new:
         return "superseded"
-    return "old" if entry == _tree_entry(bundle, intent["old"], rel) else "diverged"
+    return "diverged" if _staged_tail(bundle, rel, intent["old"]) is None else "old"
 
 
 def stale_index(bundle):
@@ -431,34 +449,109 @@ def _tree_with(bundle, base, entries):
         return private("write-tree").decode("ascii").strip()
 
 
-def _forward_index(bundle, lock, op, intent):
-    """git's own two-tree merge moves an entry only if it still equals the first tree, under
-    index.lock, and keeps everything else staged. Both trees are `old`, the second with just the
-    entries that are due, so nobody else's staged path can be in the difference."""
+_INDEX_LOCK_TEXT = b"okfy publication\n"
+INDEX_LOCK_WAIT = 5.0       # any `git status` holds the lock for a moment
+
+
+def _own_index_lock(bundle):
+    """Whether `index.lock` is OKFy's: git writes an index there, never this text."""
+    try:
+        return (bundle.root / ".git/index.lock").read_bytes() == _INDEX_LOCK_TEXT
+    except OSError:
+        return False
+
+
+def _take_index_lock(bundle, ref):
+    lock = bundle.root / ".git/index.lock"
+    if _own_index_lock(bundle):
+        lock.unlink()
+    move_dead_locks(bundle.root / ".git", _lock_names(ref))
+    deadline = time.monotonic() + INDEX_LOCK_WAIT
+    while True:
+        try:
+            fd = os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            break
+        except FileExistsError:
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(0.05)
+        except OSError:
+            return False
+    try:
+        os.write(fd, _INDEX_LOCK_TEXT)      # at once: a git's own lock can be empty, too
+        return True
+    except OSError:                         # a full disk
+        lock.unlink()
+        return False
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def _index_held(bundle, ref):
+    """git's `index.lock`, for the holder of the review lock; yields whether it was free in time.
+    While it is held no git writes the index or commits it. One that a killed OKFy left is known by
+    its text, and its owner is dead or it would hold the review lock: it goes. So do the locks of a
+    git that is proven dead (`okfy.deadlocks`), those of the refs too; a living git's stay."""
+    held = _take_index_lock(bundle, ref)
+    try:
+        yield held
+    finally:
+        if held:
+            (bundle.root / ".git/index.lock").unlink(missing_ok=True)
+
+
+def _forward_index(bundle, op, intent):
+    """For the holder of `index.lock`: the entries that are due, moved in a copy that then replaces
+    the index at once. git's own two-tree merge moves an entry only if it still equals the first
+    tree and keeps everything else staged; the two trees differ in just the entries that are due."""
     main = head(bundle)
     due = [rel for rel in _paths(op) if _index_state(bundle, intent, rel, main) == "old"]
     if not due:
         return True
-    tree = _tree_with(bundle, intent["old"], {rel: _tree_entry(bundle, main, rel) for rel in due})
-    return _mutating_git(bundle, lock, "read-tree", "-i", "-m", intent["old"], tree).returncode == 0
+    was, target = {}, {}
+    for rel in due:
+        was[rel], target[rel] = _index_entry(bundle, rel), _tree_entry(bundle, main, rel)
+        tail = _staged_tail(bundle, rel, intent["old"])
+        text = git(bundle, "cat-file", "blob", target[rel][1]) if tail else b""
+        # Somebody's staged rows follow the published ones, as in the file; the log's went along.
+        if tail and tail not in text:
+            target[rel] = target[rel][0], run_git(bundle.root, "hash-object", "-w", "--stdin", input=text + tail,
+                                                  capture_output=True, check=True).stdout.decode("ascii").strip()
+    index = bundle.root / ".git/index"
+    with tempfile.TemporaryDirectory(dir=index_path(bundle).parent) as tmp:
+        if index.exists():
+            shutil.copy2(index, f"{tmp}/index")
+        moved = run_git(bundle.root, "-c", "core.fsmonitor=false", "read-tree", "-i", "-m",
+                        _tree_with(bundle, intent["old"], was), _tree_with(bundle, intent["old"], target),
+                        env={"GIT_INDEX_FILE": f"{tmp}/index"}, capture_output=True)
+        if moved.returncode:
+            return False
+        os.replace(f"{tmp}/index", index)
+    return True
 
 
-def _settle(bundle, lock, op, intent):
-    """Forward only. The ledger goes last: until it does, its committed prefix is missing from the
+def _settle(bundle, op, intent, held):
+    """Forward only, for the holder of `index.lock` (`held`; without it the index and the ledger
+    wait). The ledger goes last: until it does, its committed prefix is missing from the
     live file, and direct writes and review decisions already refuse on that. Filing a proposal
     does not; its row is a later append and is kept."""
     *pages, log, ledger = _paths(op)
     if all([_forward(bundle, intent, rel) for rel in (*pages, log)]) \
-            and _forward_index(bundle, lock, op, intent):
+            and held and _forward_index(bundle, op, intent):
         _forward(bundle, intent, ledger)
 
 
 # --- outcomes -------------------------------------------------------------------------------------
 
+def _lock_names(ref):
+    return "index.lock", "HEAD.lock", "packed-refs.lock", f"{ref}.lock", f"{EPOCH}.lock"
+
+
 def _git_locks(bundle, intent):
-    """git's own lock files that exist now. One left by a killed git is the owner's to remove."""
-    names = ("index.lock", "HEAD.lock", "packed-refs.lock", f"{intent['ref']}.lock", f"{EPOCH}.lock")
-    found = [name for name in names if os.path.lexists(bundle.root / ".git" / name)]
+    """git's own lock files that exist now: a live git's, or one that is not proven to be a dead one's."""
+    found = [name for name in _lock_names(intent["ref"]) if os.path.lexists(bundle.root / ".git" / name)
+             and not (name == "index.lock" and _own_index_lock(bundle))]
     return {"locks": found} if found else {}
 
 
@@ -494,8 +587,8 @@ def _outcome(bundle, op, intent, position):
                              "moving them: recover() settles that")
 
 
-def _resolve(bundle, lock, op, intent):
-    """Under the lock: settle a published attempt that is outstanding, fence an unresolved one, or
+def _resolve(bundle, lock, op, intent, held):
+    """Under the review lock, and `index.lock` when `held`: settle a published attempt that is outstanding, fence an unresolved one, or
     hold. An attempt recorded as closed is only looked at."""
     try:
         main = _ref(bundle, intent["ref"])      # before the decision, so the fence can hold it to that
@@ -510,7 +603,7 @@ def _resolve(bundle, lock, op, intent):
                 return _held(op, intent, "the attempt could not be fenced; another git process or "
                                          "a leftover ref lock is in the way")
         if position == "published" and intent["phase"] in _OUTSTANDING:
-            _settle(bundle, lock, op, intent)
+            _settle(bundle, op, intent, held)
         return _outcome(bundle, op, intent, position)
     except Exception as exc:
         return _unread(op, intent, exc)
@@ -622,7 +715,9 @@ def _check_live(bundle, staged, first=None):
         if first is not None and live != first.before[path] and not (
                 rel == memory.MEMORY_FILE and (live or b"").startswith(first.before[path] or b"")):
             refuse(f"{rel} changed during the operation")
-        if _index_entry(bundle, rel) != _tree_entry(bundle, staged.old, rel):
+        # Of the ledger and the log, lines that are pending in the live file too may be staged.
+        tail = _staged_tail(bundle, rel, staged.old)
+        if tail is None or tail and not (live or b"").startswith((blob(bundle, staged.old, rel) or b"") + tail):
             refuse(f"{rel} has a staged change; the owner must settle it")
     if {rel: digest(data) for rel, data in core_pages(bundle).items()} != staged.core_before:
         refuse(f"a page under {CORE} is not as committed")
@@ -733,18 +828,22 @@ def publish(bundle, staged, host, lock):
     except Exception as exc:
         return stopped("E_PUBLICATION_INTENT", "the host did not store the intent", exc,
                        "recover the attempt if it may be stored; then stage the plan again", intent=intent)
-    try:
-        _check_live(bundle, staged, op)     # and so may record()
-        # The epoch first: git renames the refs one by one, and a crash in between must be
-        # visible from the repository alone (an epoch naming a commit the branch lacks).
-        _transaction(bundle, lock, f"okfy publish {attempt}",
-                     f"update {EPOCH} {intent['epoch']['new']} {epoch}",
-                     f"update {staged.ref} {new} {staged.old}")
-    except (ValueError, OSError) as exc:
-        blocked = str(exc)
-    else:
-        blocked = None
-    out = _record(host, _resolve(bundle, lock, op, intent))
+    with _index_held(bundle, staged.ref) as held:
+        try:
+            if not held:
+                refuse(".git/index.lock could not be taken: another git works on the index")
+            _check_live(bundle, staged, op)     # and so may record()
+            # The epoch first: git renames the refs one by one, and a crash in between must be
+            # visible from the repository alone (an epoch naming a commit the branch lacks).
+            _transaction(bundle, lock, f"okfy publish {attempt}",
+                         f"update {EPOCH} {intent['epoch']['new']} {epoch}",
+                         f"update {staged.ref} {new} {staged.old}")
+        except (ValueError, OSError) as exc:
+            blocked = str(exc)
+        else:
+            blocked = None
+        out = _resolve(bundle, lock, op, intent, held)
+    out = _record(host, out)
     if blocked and "error" in out:
         out["message"] += f": {blocked}"
     return out
@@ -952,7 +1051,7 @@ def _check_index(bundle):
     except ValueError:
         raise Held("a merge is in progress, or git cannot read the index") from None
     ledger = memory.MEMORY_FILE
-    if _index_entry(bundle, ledger) != _tree_entry(bundle, head(bundle), ledger):
+    if _staged_tail(bundle, ledger, head(bundle)) is None:
         raise Held("the ledger has a staged change")
     if stale_index(bundle):
         raise Held("the index is older than the last publication; recover that first")
@@ -1216,7 +1315,9 @@ def recover(bundle, intent, host=None):
     op = _bind(bundle, intent)
     try:
         with p.review_lock(bundle, direct=True, wait=False) as lock:
-            out = _resolve(bundle, lock, op, intent)
+            due = _index_held(bundle, intent["ref"]) if intent["phase"] in _OUTSTANDING else contextlib.nullcontext(False)
+            with due as held:
+                out = _resolve(bundle, lock, op, intent, held)
     except BlockingIOError:
         out = _held(op, intent, "a writer, or a git child that outlived one, still holds the review lock")
     return _record(host, out) if host is not None else out

@@ -525,9 +525,27 @@ reported as `diverged`. `superseded` means a later commit changed that page. `lo
 end of `meta/memory.jsonl` or `log.md` are kept after the published text; an insertion in the
 middle of `log.md` is `diverged`. Queue files in `proposals/` are never touched.
 
+**Other authors in the same repository.** From before the refs move until the index has followed them,
+`publish` holds git's own `.git/index.lock`. A `git commit` in between would commit the old index on top of the
+new commit and so take the published pages back; now it is told that another git is at work, and works a moment
+later. If a git holds that lock for more than five seconds, as `git commit -a` does while its editor is open, nothing
+is published (`not-published`), and the plan is staged again later. Whatever is staged on other pages stays staged
+and is not committed. Proposal rows that somebody staged with `git add -A` stay staged after the published rows. A
+staged change of a page of the plan refuses that plan. A killed OKFy leaves an `index.lock` with the text
+`okfy publication`: it keeps the old index from being committed, and the next `recover` or `publish` removes it.
+Of two hosts that stage a plan at the same time one publishes; the other is refused whole ("the branch moved").
+
 **Held for the owner** (`uncertain`, nothing changed): one ref moved and the other did not, the
-branch was switched, a leftover `*.lock` from a killed git, an unreadable or missing epoch chain.
-OKFy removes no lock and completes no half-moved pair of refs.
+branch was switched, a `*.lock` whose git may be alive, an unreadable or missing epoch chain.
+OKFy completes no half-moved pair of refs.
+
+**A lock of a killed git** goes by itself, on Linux: `publish` and `recover` move `index.lock`,
+`HEAD.lock`, `packed-refs.lock` and the locks of the branch and the epoch to `.git/okfy-dead-locks/`
+when they are ten minutes old, do not change, nobody has them open and every git of this user, stopped ones
+included, is seen to work in another repository. All five move, or none. What `okfy.deadlocks` cannot see it
+does not decide: in a container, on a network file system and on macOS the lock stays, is named in
+`locks`, and the owner removes it. A git on another machine or in a virtual machine that writes to
+this directory over a shared folder is not seen from here: do not share a bundle's `.git` that way.
 
 **Limits on availability.** These hold a healthy bundle too, on purpose: proof is a receipt on the
 branch's **first-parent** history, and a commit that is only reachable is not that proof.

@@ -51,6 +51,20 @@ unreleased `host` argument of `write_direct` and `evolution.reorganize`; version
 not migrated (settle an open one with the local commit `b47ec0f2` first).
 `scripts/publication-harness.py` interrupts real writers to check this. See [evolutionary memory](docs/evolutionary-memory.md#publishing-by-git-refs-host).
 
+### Other authors in the bundle's repository are safe from a publication, and it from them
+
+`publish` and `recover` hold git's own `.git/index.lock` from before the refs move until the index has followed. Until
+now a person's `git commit` in that moment committed the old index and silently took the published pages and receipts
+back. While another git holds the lock nothing is published, and the plan can be staged again. Pending
+proposals that somebody staged (`git add -A`) no longer refuse every publication: they stay staged after the
+published rows.
+
+A git that is killed leaves `index.lock` or a ref's `.lock`, and until now every publication waited until somebody
+removed it. On Linux `publish` and `recover` now move such a lock to `.git/okfy-dead-locks/` once
+`/proc` shows that its git cannot be alive; nothing is deleted. A lock that a running or stopped git may
+own always stays. macOS, containers and network file systems are as before. See
+[evolutionary memory](docs/evolutionary-memory.md#publishing-by-git-refs-host).
+
 ### A private stdio host can publish through `okfy-mcp`
 
 With `OKFY_PUBLICATION_SCRATCH` set, `okfy_plan_begin` opens a plan, `okfy_write` and `okfy_reorganize` stage

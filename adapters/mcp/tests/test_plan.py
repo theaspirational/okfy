@@ -608,7 +608,7 @@ class Interrupted(Case):
         self.assertEqual(publication.recover(self.bundle, intent)["outcome"], "not-published")
         self.git("clean", "-qfd")
         intent, index = self.killed(0), self.root / ".git/index.lock"
-        index.touch()
+        index.write_bytes(b"")      # another git's, in the place of the one the killed OKFy left
         out = publication.recover(self.bundle, intent)
         self.assertEqual((out["settlement"], out["locks"]), ("pending", ["index.lock"]))
         self.assertTrue(index.exists())

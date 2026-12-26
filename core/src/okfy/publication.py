@@ -516,7 +516,8 @@ def _index_held(bundle, ref):
     try:
         yield held
     finally:
-        if held:
+        # git tells whoever meets the lock to remove it: what is there then is another git's.
+        if held and _own_index_lock(bundle):
             (bundle.root / ".git/index.lock").unlink(missing_ok=True)
 
 
@@ -544,7 +545,7 @@ def _forward_index(bundle, op, intent):
         moved = run_git(bundle.root, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "read-tree", "-i", "-m",
                         _tree_with(bundle, intent["old"], was), _tree_with(bundle, intent["old"], target),
                         env={"GIT_INDEX_FILE": f"{tmp}/index"}, capture_output=True)
-        if moved.returncode:
+        if moved.returncode or not _own_index_lock(bundle):
             return False
         os.replace(f"{tmp}/index", index)
     return True

@@ -165,6 +165,22 @@ class ForeignGit(test_plan.Case):
         self.lock.write_bytes(publication._INDEX_LOCK_TEXT)
         self.assertEqual(self.publish()["settlement"], "settled")
 
+    def test_a_lock_that_somebody_removed_and_another_git_took_is_not_touched(self):
+        real = publication._transaction
+
+        def taken(*args):       # as git's own message says to: rm .git/index.lock
+            real(*args)
+            self.lock.unlink()
+            self.lock.touch()
+        index = (self.root / ".git/index").read_bytes()
+        with mock.patch.object(publication, "_transaction", taken):
+            out = self.publish()
+        self.assertEqual((out["outcome"], out["settlement"]), ("published", "pending"))
+        self.assertTrue(self.lock.exists())
+        self.assertEqual((self.root / ".git/index").read_bytes(), index)
+        self.lock.unlink()
+        self.assertEqual(publication.recover(self.bundle, out["intent"])["settlement"], "settled")
+
     def test_a_writer_killed_while_it_makes_the_lock_leaves_none_that_passes_for_a_gits(self):
         class Killed(BaseException):
             pass

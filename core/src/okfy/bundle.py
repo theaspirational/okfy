@@ -123,7 +123,7 @@ class Bundle:
 
     def pages(self, prefix: str = ""):
         """`(id, bytes)` of every concept file whose ID starts with `prefix`,
-        sorted by path. A file that went away or cannot be read is left out."""
+        sorted by path. What went away, cannot be read or is no file is left out."""
         for p in self.iter_md_files():
             cid = self.concept_id(p)
             if cid.startswith(prefix):
@@ -132,8 +132,9 @@ class Bundle:
                     yield cid, raw
 
     def page(self, cid: str) -> bytes | None:
+        path = self.root / f"{cid}.md"
         try:
-            return (self.root / f"{cid}.md").read_bytes()
+            return path.read_bytes() if path.is_file() else None    # a pipe would never end
         except OSError:
             return None
 

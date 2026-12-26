@@ -13,7 +13,9 @@ FIELD_WEIGHTS = {"title": 3, "aliases": 3, "tags": 2, "description": 2, "body": 
 # @2: entries may carry period_start / period_end (timeline concepts). A cache
 # written by @1 code would lack them while still looking fresh, so the bump
 # makes such a cache "foreign-schema" and readers rebuild in memory.
-INDEX_SCHEMA = "okfy-index@2"
+# @3: `пам'ять` is one token and entries may carry `compounds`: a search over an
+# entry of @2 would miss both.
+INDEX_SCHEMA = "okfy-index@3"
 PERIOD_FIELDS = ("period_start", "period_end")
 
 
@@ -237,8 +239,8 @@ def load_index(bundle: Bundle) -> dict:
     return build_index(bundle)
 
 
-# The entries of the last search, by the digest of their page's bytes: a search
-# after a write or at another commit parses only the pages that changed.
+# The entries of the pages searched last, by the digest of their bytes: a search
+# after a write, at another commit or of another folder parses only what changed.
 _searched: dict[bytes, dict] = {}
 
 
@@ -269,5 +271,5 @@ def search_entries(bundle: Bundle, prefix: str = "") -> list[dict]:
             e["tokens"] = [sys.intern(t) for t in e["tokens"]]
         used[key] = e
         out.append({**e, "id": cid})
-    _searched = used
+    _searched = {k: e for k, e in _searched.items() if not e["id"].startswith(prefix)} | used
     return out

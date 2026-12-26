@@ -1,11 +1,14 @@
 """okfy_query finds Ukrainian word forms, searches one folder or one commit,
 reads `rc.4` as one word on request, and quotes the page around the match."""
+import hashlib
 import json
 import math
+import os
 import subprocess
 
 import pytest
 
+from okfy import frontmatter, index
 from okfy.bm25 import BM25, NEAR_WEIGHT, STOPWORDS, query_terms, tokenize
 from okfy.bundle import Bundle
 from okfy.query import query
@@ -251,3 +254,73 @@ async def test_the_tool_offers_the_new_arguments_and_all_are_optional(root):
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+# ------------------------------------------------------------ found in review
+def test_a_title_or_description_that_is_no_text_hides_no_page(root):
+    bodies(root, good="garden")
+    write(root, {"notes/day": "---\ntype: note\ntitle: 2026-12-15\ndescription: 5\n---\ngarden",
+                 "notes/empty": "---\ntype: note\ntitle:\ndescription:\n---\ngarden",
+                 "notes/shape": "---\ntype: note\ntitle: [a, b]\ndescription: {a: 1}\n---\ngarden"})
+    hits = {h["id"]: h for h in handlers.h_query(Target(root), "garden", prefix="notes/")["results"]}
+    assert set(hits) == {"notes/good", "notes/day", "notes/empty", "notes/shape"}
+    assert (hits["notes/day"]["title"], hits["notes/day"]["description"], hits["notes/empty"]["title"]) == ("2026-12-15", "5", "")
+
+
+def test_whole_words_searches_a_query_of_stopwords_alone_and_in_any_other_they_stay_noise(root):
+    bodies(root, office="Ask IT about the printer", garden="It is a garden", other="Nothing")
+    for asked in ("IT", "what is it"):
+        assert sorted(ids(root, asked, whole_words=True)) == ["garden", "office"]
+        assert ids(root, asked) == []
+    assert ids(root, "what is a printer", whole_words=True) == ["office"]
+
+
+def test_a_pipe_among_the_pages_does_not_stop_the_search(root):
+    bodies(root, a="garden")
+    os.mkfifo(root / "notes/pipe.md")
+    assert ids(root, "garden") == ["a"]
+
+
+def test_searches_of_two_folders_in_turn_parse_each_page_once(root, monkeypatch):
+    bodies(root, a="garden", b="gardens")
+    write(root, {"notes/timeline/r": page(type_="timeline", body="garden")})
+    parsed, parse = [], frontmatter.parse
+    monkeypatch.setattr(index.frontmatter, "parse", lambda text, fast=False: parsed.append(text) or parse(text, fast))
+    entries = lambda prefix: [e["id"] for e in index.search_entries(Bundle(root), prefix)]  # noqa: E731
+    monkeypatch.setattr(index, "_searched", {})
+    for _ in range(2):
+        assert entries("notes/") == ["notes/a", "notes/b", "notes/timeline/r"]
+        assert entries("notes/timeline/") == ["notes/timeline/r"]
+    assert len(parsed) == 3
+    (root / "notes/b.md").unlink()
+    entries("notes/")
+    assert {e["id"] for e in index._searched.values()} == {"notes/a", "notes/timeline/r"}
+
+
+def test_a_cache_written_before_compounds_were_indexed_is_not_searched(root):
+    """A bundle packaged by the OKFy before this search, and no page changed since."""
+    bodies(root, a="v0.32.0-rc.4", b="rc 4")
+    built = index.build_index(Bundle(root))
+    for e in built["concepts"]:
+        e.pop("compounds", None)
+    old = {**built, "schema": "okfy-index@2", "content_fingerprint": index.content_digest(built["concepts"])}
+    (root / "meta/package.json").write_text("{}")
+    index.save_index(Bundle(root), old)
+    assert ids(root, "rc.4", whole_words=True) == ["a"]
+
+
+def test_a_page_and_the_listing_can_be_read_at_a_commit_too(root):
+    bodies(root, a="first", b="gone")
+    v1, t = commit(root), Target(root)
+    text = (root / "notes/a.md").read_text()
+    bodies(root, a="draft", c="new")
+    (root / "notes/b.md").unlink()
+    shown = handlers.h_show(t, "notes/a", commit=v1)
+    assert (shown["content"], shown["sha256"], shown["commit"]) == (text, hashlib.sha256(text.encode()).hexdigest(), v1)
+    listed = handlers.h_overview(t, listing=True, commit=v1)
+    assert [c["id"] for c in listed["concepts"]] == ["meta/corpus", "meta/purpose", "notes/a", "notes/b"]
+    assert (listed["commit"], listed["unreadable"], listed["concepts"][2]["sha256"]) == (v1, [], shown["sha256"])
+    assert "commit" not in handlers.h_overview(t, listing=True) and "draft" in handlers.h_show(t, "notes/a")["content"]
+    for call in (lambda: handlers.h_show(t, "notes/c", commit=v1), lambda: handlers.h_show(t, "notes/a", commit="HEAD"),
+                 lambda: handlers.h_show(t, concept_ids=["notes/a"], commit=v1), lambda: handlers.h_overview(t, commit=v1)):
+        assert "error" in handlers.safe_call(call)

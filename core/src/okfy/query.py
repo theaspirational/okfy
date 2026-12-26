@@ -11,9 +11,14 @@ from okfy.validate import external_links
 from okfy.words import excerpt
 
 
+def _shown(v) -> str:
+    """A title or description as text: YAML reads `title: 2026-12-15` as a date and `title:` as nothing."""
+    return v if isinstance(v, str) else "" if v is None else str(v)
+
+
 def _hit(c: dict, score: float | None = None) -> dict:
-    h = {"id": c["id"], "type": c["type"], "title": c["title"],
-         "description": c["description"], "score": score}
+    h = {"id": c["id"], "type": c["type"], "title": _shown(c["title"]),
+         "description": _shown(c["description"]), "score": score}
     if c.get("stale"):
         h["stale"] = True
         h["stale_reason"] = c.get("stale_reason", "")

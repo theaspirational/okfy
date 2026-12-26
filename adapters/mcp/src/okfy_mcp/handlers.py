@@ -360,6 +360,16 @@ def _neighbours(t: Target, c) -> tuple[list[dict], int]:
     return neighbours, len(out_links) - len(neighbours)
 
 
+def _at(t: Target, commit: str | None):
+    """The bundle's files, or with `commit` the pages of that commit of its repository."""
+    if commit is None:
+        return t.bundle
+    if t.is_workspace:
+        raise ValueError(f"{E_QUERY_SCOPE_WORKSPACE}: commit names a version of one bundle — point the "
+                         "server at a member bundle's own path")
+    return CommittedBundle(t.bundle.root, commit)
+
+
 def _read_concept(path) -> tuple[bytes, str, str]:
     """Read a concept file's bytes exactly ONCE — v0.25 (F06): the digest
     and the text handed back must be two derivations of that SAME capture,
@@ -378,7 +388,10 @@ def _read_concept(path) -> tuple[bytes, str, str]:
     need that normalization, since a CRLF-line-ended file is a perfectly
     valid concept, just spelled with `\\r\\n`. Only the TEXT view is
     normalized — the digest, and what's on disk, are untouched."""
-    raw = path.read_bytes()
+    return _derived(path.read_bytes())
+
+
+def _derived(raw: bytes) -> tuple[bytes, str, str]:
     sha256 = hashlib.sha256(raw).hexdigest()
     text = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     return raw, sha256, text
@@ -386,9 +399,13 @@ def _read_concept(path) -> tuple[bytes, str, str]:
 
 def _h_show_one(t: Target, concept_id: str, max_chars: int,
                 section: str | None, session: Session | None,
-                outline: bool = False) -> dict:
-    c = _resolve_concept(t, concept_id)
-    _, file_sha256, content = _read_concept(c.path)
+                outline: bool = False, commit: str | None = None) -> dict:
+    if commit is None:
+        _, file_sha256, content = _read_concept(_resolve_concept(t, concept_id).path)
+    else:
+        bundle = _at(t, commit)
+        q.show(bundle, concept_id)
+        _, file_sha256, content = _derived(bundle.page(concept_id))
     if outline:
         # the headings and the sha, no body: pick a `section` from these
         if session is not None:
@@ -478,7 +495,10 @@ def h_show(t: Target, concept_id: str | None = None,
            concept_ids: list[str] | None = None, max_chars: int = 20000,
            max_tokens: int = render.DEFAULT_SHOW_MAX_TOKENS,
            section: str | None = None, session: Session | None = None,
-           outline: bool = False) -> dict:
+           outline: bool = False, commit: str | None = None) -> dict:
+    if concept_ids is not None and commit is not None:
+        raise ValueError(f"{q.E_COMMIT}: concept_ids are read from the files, not from a commit "
+                         "— pass one concept_id, or leave out commit")
     if concept_ids is not None:
         out = _h_show_many(t, concept_ids, max_tokens, session)
     elif concept_id is None:
@@ -488,7 +508,9 @@ def h_show(t: Target, concept_id: str | None = None,
               "way_out": "pass concept_id (one id) or concept_ids "
                         "(a list, max 10)"}
     else:
-        out = _h_show_one(t, concept_id, max_chars, section, session, outline)
+        out = _h_show_one(t, concept_id, max_chars, section, session, outline, commit)
+        if commit is not None:
+            out["commit"] = commit
     out["notice"] = render.NOTICE
     return out
 
@@ -662,7 +684,7 @@ def _listing_metadata(meta: dict) -> dict:
     return fields
 
 
-def _listing(t: Target, type_: str | None, max_items, offset) -> dict:
+def _listing(t: Target, type_: str | None, max_items, offset, commit: str | None = None) -> dict:
     """The live structured listing: every concept file in the bundle as it is
     on disk NOW, `{id, type, title, description, sha256}`, sorted by id.
 
@@ -691,7 +713,8 @@ def _listing(t: Target, type_: str | None, max_items, offset) -> dict:
     means equal observed id/hash sets, not no intervening (ABA) changes.
     For bounded refreshes use identical filters, require no unreadable
     entries and matching page identities, retry changed scans, and verify
-    selected show digests separately. This is not a fence or snapshot.
+    selected show digests separately. This is not a fence or snapshot; with
+    `commit` the pages are that commit's, all of one version.
     Read-only; no index is built and nothing is written."""
     if t.is_workspace:
         raise ValueError(
@@ -706,14 +729,15 @@ def _listing(t: Target, type_: str | None, max_items, offset) -> dict:
                 "previous page) and max_items >= 1")
     entries: list[dict] = []
     unreadable: list[str] = []
-    for path in _listing_paths(t.bundle, unreadable):
-        cid = t.bundle.concept_id(path)
+    pages = _at(t, commit).pages() if commit is not None else (
+        (t.bundle.concept_id(path), path) for path in _listing_paths(t.bundle, unreadable))
+    for cid, page in pages:
         try:
             # Bound-root check before opening; not a hostile-race closure.
-            if not path.resolve().is_relative_to(t.bundle.root):
+            if commit is None and not page.resolve().is_relative_to(t.bundle.root):
                 unreadable.append(cid)
                 continue
-            _, sha, text = _read_concept(path)
+            _, sha, text = _read_concept(page) if commit is None else _derived(page)
             meta, _ = frontmatter.parse(text)
             fields = _listing_metadata(meta)
         except (OSError, UnicodeDecodeError, frontmatter.FrontmatterError):
@@ -730,12 +754,16 @@ def _listing(t: Target, type_: str | None, max_items, offset) -> dict:
            "listing_sha256": digest.hexdigest(), "unreadable": sorted(unreadable)}
     if end < len(entries):
         out["next_offset"] = end
+    if commit is not None:
+        out["commit"] = commit
     return out
 
 
 def h_overview(t: Target, type_: str | None = None, max_items: int = 50,
                max_chars: int = 20000, shard: str | None = None,
-               offset: int = 0, listing: bool = False) -> dict:
+               offset: int = 0, listing: bool = False, commit: str | None = None) -> dict:
+    if commit is not None and not listing:
+        raise ValueError(f"{q.E_COMMIT}: only the listing is read from a commit — pass listing=true, or leave out commit")
     if listing:
         if shard is not None:
             raise ValueError(
@@ -743,7 +771,7 @@ def h_overview(t: Target, type_: str | None = None, max_items: int = 50,
                 "exclusive (a shard is a page of generated text, the listing "
                 "is read from the concept files) — pass either listing or "
                 "shard, not both")
-        return _listing(t, type_, max_items, offset)
+        return _listing(t, type_, max_items, offset, commit)
     if shard is not None:
         if t.is_workspace:
             raise ValueError(

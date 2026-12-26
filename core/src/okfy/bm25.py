@@ -28,9 +28,12 @@ def query_terms(text: str, protected: frozenset[str] | set[str] = frozenset(),
     `protected`: the query's own tokens when the whole query is a concept's
     title or alias (query.domain_tokens). A query that names a concept is
     vocabulary, not noise; the same words in any other query stay noise.
-    `whole_words` keeps `rc.4` or `follow-up` one term, and each term once."""
+    `whole_words` keeps `rc.4` or `follow-up` one term, and each term once. A
+    query of stopwords alone ("IT") then keeps them: an empty result would say
+    that no page holds it."""
     found = dict.fromkeys(words(text)) if whole_words else tokenize(text)
-    return [t for t in found if t not in STOPWORDS or t in protected]
+    kept = [t for t in found if t not in STOPWORDS or t in protected]
+    return kept or (list(found) if whole_words else [])
 
 
 # What a match through a spelling alternation, or through one part of a

@@ -21,6 +21,11 @@ pages of one commit read from git, each checked against its name, instead of the
 A page whose frontmatter does not parse is found by its text and no longer fails every search of the bundle.
 Repeated searches in one process parse only the pages that changed.
 
+A title or description that is no text (`title: 2026-12-15`, or nothing) no longer fails a search. With `whole_words` a
+query of stopwords alone ("IT") is searched for them.
+
+`okfy_show` (one page) and `okfy_overview` with `listing` take `commit` too, and repeat it.
+
 The index schema is now `okfy-index@3` (`пам'ять` is one token; entries may carry `compounds`), and `words.py` counts
 as retrieval code. An index cache written before is not used until `okfy package` or `okfy index` runs again; until
 then a search builds the index in memory. Recorded evals become stale, as after every change of ranking.

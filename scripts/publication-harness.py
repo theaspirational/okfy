@@ -7,7 +7,7 @@ Standard library and git only (plus okfy's own PyYAML); needs no install and no 
 bundle, page and actor is fictional and built below the scratch directory. Writers run as separate
 processes through the core functions (`plan.Plan`, `publication.*`), mostly with a plan of one step, and are
 stopped with SIGKILL while a real git hook holds the git child at a known point. Nothing is
-patched (one check adds an owner's commit at a point no hook reaches), and no check removes a lock, ref or file to make a recovery succeed. The mixed-refs case
+patched (one check adds an owner's commit and one a kill at a point no hook reaches), and no check removes a lock, ref or file to make a recovery succeed. The mixed-refs case
 needs strace to stop git between two renames; without it, it is reported as SKIP.
 """
 import argparse
@@ -98,6 +98,10 @@ def writer(base, call, attempt, mode):
         applied.append(str(self.bundle.root))
         return real(self, *args, **kw)
     evolution.Operation.apply = counted     # observes only
+    if mode == "die-at-ledger":
+        forward = publication._forward
+        publication._forward = lambda bundle, intent, rel: (
+            os.kill(os.getpid(), signal.SIGKILL) if rel == LEDGER else forward(bundle, intent, rel))
     host, plan = FileHost(base, attempt, mode), None
     try:
         plan, out = Plan.begin(Bundle(base / "bundle"), host.scratch, call.pop("operation_id"), actor=call["actor"])
@@ -202,8 +206,21 @@ class Case:
         return json.loads((self.base / "host" / f"{attempt}.json").read_text())
 
     def snapshot(self):
+        """Without the index.lock of a killed OKFy, which every recover clears."""
         return {str(path): (path.lstat().st_mtime_ns, path.read_bytes())
-                for path in self.root.rglob("*") if path.is_file()}
+                for path in self.root.rglob("*") if path.is_file() and not (
+                    path == self.lock and path.read_bytes() == publication._INDEX_LOCK_TEXT)}
+
+    @property
+    def lock(self):
+        return self.root / ".git/index.lock"
+
+    def owner_unlocks(self):
+        """The killed writer's index.lock keeps every git from committing the old index. An owner who
+        does not wait for recover removes it by hand, as git says."""
+        done = subprocess.run(["git", "-C", str(self.root), "commit", "-qam", "owner"], capture_output=True)
+        assert done.returncode == 128 and b"index.lock" in done.stderr, done
+        self.lock.unlink()
 
     def status(self, attempt):
         before = self.snapshot()
@@ -404,6 +421,7 @@ def late_edits_survive(case):
         kill(child)
         case.release()
         quiet(case, attempt)
+    case.owner_unlocks()
     page, log = case.root / f"{B}.md", case.root / "log.md"
     draft = page.read_bytes() + b"\nEditor draft.\n"
     page.write_bytes(draft)
@@ -433,15 +451,12 @@ def late_edits_survive(case):
 
 def killed_while_settling(case):
     """Killed after the index went forward and before the ledger did."""
-    call = case.split()
-    with case.held_at("post-index-change", ":", call) as (child, attempt, _):
-        kill(child)
-        case.release()
-        quiet(case, attempt)
+    _, attempt = case.run(case.split(), "die-at-ledger")
     out = case.status(attempt)
     assert out["settlement"] == "pending" and out["files"][LEDGER] == "old", out
     assert out["files"][f"{A}.md"] == "new" and set(out["index"].values()) == {"new"}
     # An unrelated owner commit in between does not strand it.
+    case.owner_unlocks()
     (case.root / "notes/free.md").write_text("---\ntype: Memory\ntitle: F\ndescription: F\n---\nOwner.\n")
     case.git("commit", "-qm", "owner", "--", "notes/free.md")
     assert case.recover(attempt)["settlement"] == "settled"
@@ -804,6 +819,7 @@ def restored_ledger_is_not_settled(case):
     call = case.move()
     attempt = published_then_killed(case, call)
     published = case.rev()
+    case.owner_unlocks()
     free.write_text(free.read_text() + "\nStaged draft.\n")
     case.git("add", "notes/free.md")
     staged = case.git("ls-files", "-s", "--", "notes/free.md")
@@ -942,6 +958,7 @@ def lost_receipts_are_reported(case):
     """The owner commits the whole old index by hand over a pending publication, by plain git."""
     call = case.move()
     attempt = published_then_killed(case, call)
+    case.owner_unlocks()
     case.git("commit", "-qm", "owner, by hand")
     assert LEDGER.encode() not in case.git("ls-tree", "-r", "--name-only", "HEAD")
     main, tree = case.rev(), case.git("status", "--porcelain")
@@ -1164,7 +1181,9 @@ def refs_that_move_during_the_decision(case):
 
     def meanwhile(bundle, intent, outcome, *, write=False):
         if write:
-            case.git("commit", "-q", "--allow-empty", "--only", "-m", "owner, just now")
+            # By refs alone: recover holds the index, so no `git commit` gets in between.
+            new = case.git("commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "owner, just now")
+            case.git("update-ref", "refs/heads/main", new.decode().strip())
         return real(bundle, intent, outcome, write=write)
     publication._epoch_oid = meanwhile
     try:

@@ -522,7 +522,7 @@ def _forward_index(bundle, op, intent):
     with tempfile.TemporaryDirectory(dir=index_path(bundle).parent) as tmp:
         if index.exists():
             shutil.copy2(index, f"{tmp}/index")
-        moved = run_git(bundle.root, "-c", "core.fsmonitor=false", "read-tree", "-i", "-m",
+        moved = run_git(bundle.root, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "read-tree", "-i", "-m",
                         _tree_with(bundle, intent["old"], was), _tree_with(bundle, intent["old"], target),
                         env={"GIT_INDEX_FILE": f"{tmp}/index"}, capture_output=True)
         if moved.returncode:

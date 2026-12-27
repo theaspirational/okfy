@@ -71,6 +71,10 @@ _COMPOUND = re.compile(r"(?<![^\W_])[^\W_]++(?:(?:[./]|[-_]+)[^\W_]+)+")
 _SEPARATOR = re.compile(r"[./_-]")
 _PROSE = re.compile(r"[^\W\d_]+(?:(?:-[^\W\d_]+)+|/[^\W\d_]+)")
 _RELEASE_TAG = re.compile(r"-(rc\.\d+)$")
+# The number of v0.32.0 and of gpt-5.5: a letter or a name of letters, then digits with a dot.
+_NUMBERED = re.compile(r"(?:v|(?:[^\W\d_]+-)+v?)(\d+(?:\.\d+)+)")
+# Of a longer path every component, and runs up to this long: all runs of a path of n would be n * n / 2.
+_RUN = 8
 _DAY = re.compile(r"\d{4}-\d{2}-\d{2}(?:t\d{2})?")
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T[\d:+.Z-]*[\dZ](?=\.?(?:[\s'\"`,;)\]!?|]|$))")
 
@@ -102,17 +106,23 @@ def _is_date(stamp: str) -> bool:
 
 def _compound_forms(raw: str, text: str, at: int) -> set[str]:
     """What the compound `raw`, found at text[at:], may be asked for as: itself,
-    a component of a path, a file name without `.md`, the release tag of a
-    version (v0.32.0-rc.4), and the day and the month of a date or timestamp."""
+    one or several neighbouring components of a path, a file name without `.md`, the
+    release tag of a version (v0.32.0-rc.4), the number of a named or `v` version
+    (gpt-5.5, v0.32.0), and the day and the month of a date or timestamp."""
     low = raw.lower()
     forms = {low}
-    for name in (low, *low.split("/")):
+    parts = low.split("/")
+    runs = ("/".join(parts[i:i + n]) for i in range(len(parts)) for n in range(1, min(_RUN, len(parts) - i) + 1))
+    for name in (low, *runs):
         forms.add(name)
         name = name.removesuffix(".md")
         forms.add(name)
         tag = _RELEASE_TAG.search(name)
         if tag:
             forms.add(tag.group(1))
+        number = _NUMBERED.fullmatch(name)
+        if number:
+            forms.add(number.group(1))
     if _DAY.fullmatch(low):
         stamp = low
         if len(low) > 10:                  # the word ends at the first colon of a timestamp

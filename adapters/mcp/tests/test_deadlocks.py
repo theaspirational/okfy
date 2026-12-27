@@ -3,6 +3,7 @@ import os
 import signal
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -87,6 +88,54 @@ class DeadLocks(test_plan.Case):
         (self.git_dir / "index.lock").touch()
         self.assertEqual(self.publish()["settlement"], "settled")
         self.assertEqual(len(list(self.aside.iterdir())), 3)
+
+    def test_reconcile_names_the_locks_that_stay_and_moves_a_dead_gits_so_that_no_plan_is_made_for_nothing(self):
+        self.quiet()
+        child = self.foreign()
+        with mock.patch.object(publication, "INDEX_LOCK_WAIT", 0.1):
+            def locks():
+                out = publication.reconcile(self.bundle, publication.ledger_state(self.bundle))
+                self.assertEqual(out["effect"], "unchanged", out)
+                return out["locks"]
+            self.assertEqual(locks(), NAMES)
+            child.kill()
+            child.wait()
+            self.assertEqual((locks(), self.lock.exists()), ([], False))
+            # In a container nothing says that its git is dead.
+            (self.git_dir / "index.lock").touch()
+            with mock.patch.object(deadlocks, "_on_this_machine", return_value=False):
+                self.assertEqual(locks(), ["index.lock"])
+                out = self.publish()
+                self.assertEqual((out["outcome"], out["locks"]), ("not-published", ["index.lock"]))
+                self.assertIn(".git/index.lock could not be taken", out["message"])
+            # A killed OKFy's own goes with the next publication.
+            (self.git_dir / "index.lock").write_bytes(publication._INDEX_LOCK_TEXT)
+            self.assertEqual(locks(), [])
+
+    def test_a_lock_that_a_living_git_holds_for_a_moment_is_not_named(self):
+        lock = self.git_dir / "index.lock"
+        lock.touch()
+        timer = threading.Timer(0.3, lock.unlink)
+        timer.start()
+        self.addCleanup(timer.join)
+        with mock.patch.object(deadlocks, "AGE", 60):
+            self.assertEqual(publication.reconcile(self.bundle, publication.ledger_state(self.bundle))["locks"], [])
+
+    def test_reconcile_answers_where_no_branch_is_checked_out(self):
+        self.git("checkout", "-q", "--detach")
+        out = publication.reconcile(self.bundle, publication.ledger_state(self.bundle))
+        self.assertEqual((out["effect"], out["locks"]), ("unchanged", []))
+
+    def test_a_rebase_moves_the_locks_of_a_killed_git(self):
+        self.quiet()
+        before = self.head()
+        self.assertEqual(self.publish()["settlement"], "settled")
+        self.git("reset", "-q", "--hard", "HEAD^")
+        self.assertEqual(self.head(), before)
+        self.lock.touch()
+        epoch = self.git("rev-parse", publication.EPOCH).decode().strip()
+        self.assertEqual(publication.rebase(self.bundle, epoch, self.git("rev-parse", "HEAD").decode().strip())["effect"], "rebased")
+        self.assertEqual(self.publish()["settlement"], "settled")
 
     def test_an_attempt_that_a_living_git_held_up_is_closed_once_that_git_is_dead(self):
         self.quiet()

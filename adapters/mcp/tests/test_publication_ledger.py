@@ -829,7 +829,7 @@ else:
 
 class Reconcile(SalvageFixture):
     RECONCILE = "okfy_publication_reconcile"
-    ANSWER = {"version", "effect", "replayed", "reason", "completed", "fragment", "ledger", "interrupted"}
+    ANSWER = {"version", "effect", "replayed", "reason", "completed", "fragment", "ledger", "interrupted", "locks"}
     CLEAN = {"command": None, "missing_proposals": []}
 
     def filed(self, word, target="charter"):
@@ -860,7 +860,7 @@ class Reconcile(SalvageFixture):
         out = self.reconcile(expected)
         self.assertEqual((out["effect"], out["error"]), ("refused", "E_LEDGER_RECONCILE"), out)
         self.assertIn(reason, out["reason"])
-        self.assertEqual([out[k] for k in ("completed", "fragment", "ledger", "interrupted")], [None] * 4)
+        self.assertEqual([out[k] for k in ("completed", "fragment", "ledger", "interrupted", "locks")], [None] * 5)
         self.assertEqual((self.snapshot(), self.git("for-each-ref")), before)
 
     def completed(self, expected, size, replayed=False):

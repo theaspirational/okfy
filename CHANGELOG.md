@@ -12,9 +12,10 @@ Every search now matches the common noun and adjective endings of a Ukrainian wo
 are in the new module `okfy.words`; a word of any other alphabet matches exactly itself, with the same score as
 before. Passages count the same forms.
 
-`okfy_query` takes four optional arguments: `prefix` (one folder of concept IDs, ranked on its own), `commit` (the
+`okfy_query` takes five optional arguments: `prefix` (one folder of concept IDs, ranked on its own), `exclude_prefix`
+(one folder left out), `commit` (the
 pages of one commit read from git, each checked against its name, instead of the files), `whole_words` (`rc.4`,
-`TASK-123` or a date is one word) and `excerpt_chars` (an `excerpt` of the page around the match). The answer repeats
+`TASK-123` or a date is one word; a part of a path finds the path, and `5.5` finds `gpt-5.5`) and `excerpt_chars` (an `excerpt` of the page around the match). The answer repeats
 `prefix` and `commit`. New refusals: `E_QUERY_PREFIX`, `E_QUERY_COMMIT`, `E_QUERY_SCOPE_WORKSPACE`. See
 [the adapter's README](adapters/mcp/README.md#scope-and-words-of-a-search).
 
@@ -63,7 +64,9 @@ used to be able to leave an empty one that passed for a git's.
 A git that is killed leaves `index.lock` or a ref's `.lock`, and until now every publication waited until somebody
 removed it. On Linux `publish` and `recover` now move such a lock to `.git/okfy-dead-locks/` once
 `/proc` shows that its git cannot be alive; nothing is deleted. A lock that a running or stopped git may
-own always stays. macOS, containers and network file systems are as before. See
+own always stays. On macOS, in a container and on a network file system the lock stays until the owner removes it.
+`reconcile` does the same and names in `locks` what stays, so a host can wait and not have a plan made that cannot be
+published; a `not-published` answer names them too, and `rebase` no longer stops at a dead git's lock. See
 [evolutionary memory](docs/evolutionary-memory.md#publishing-by-git-refs-host).
 
 ### A private stdio host can publish through `okfy-mcp`

@@ -490,6 +490,7 @@ Every answer has these keys; it quotes no page, proposal or ledger text:
 | `fragment` | `{length, sha256}` of the bytes moved to `log.md`, else `null` |
 | `ledger` | the new `ledger_state`, `null` when `refused` or `uncertain` |
 | `interrupted` | `{command, missing_proposals}`, `null` when `refused` or `uncertain` |
+| `locks` | git's own lock files that would stop a publication now, after a dead git's were moved aside and a live one was given five seconds; `[]` for none, `null` when `refused` or `uncertain` |
 
 `refused` and `uncertain` add `error` and `way_out`. The same `expected` may be sent again after a lost
 answer or a crash, also one in the middle of the append.
@@ -529,7 +530,7 @@ middle of `log.md` is `diverged`. Queue files in `proposals/` are never touched.
 `publish` holds git's own `.git/index.lock`. A `git commit` in between would commit the old index on top of the
 new commit and so take the published pages back; now it is told that another git is at work, and works a moment
 later. If a git holds that lock for more than five seconds, as `git commit -a` does while its editor is open, nothing
-is published (`not-published`), and the plan is staged again later. Whatever is staged on other pages stays staged
+is published (`not-published`, with the lock in `locks`), and the plan may be staged again once it is gone. Whatever is staged on other pages stays staged
 and is not committed. Proposal rows that somebody staged with `git add -A` stay staged after the published rows. A
 staged change of a page of the plan refuses that plan. A killed OKFy leaves an `index.lock` with the text
 `okfy publication`: it keeps the old index from being committed, and the next `recover` or `publish` removes it.
@@ -539,12 +540,13 @@ Of two hosts that stage a plan at the same time one publishes; the other is refu
 branch was switched, a `*.lock` whose git may be alive, an unreadable or missing epoch chain.
 OKFy completes no half-moved pair of refs.
 
-**A lock of a killed git** goes by itself, on Linux: `publish` and `recover` move `index.lock`,
+**A lock of a killed git** goes by itself, on Linux: `publish`, `recover`, `reconcile` and `rebase` move `index.lock`,
 `HEAD.lock`, `packed-refs.lock` and the locks of the branch and the epoch to `.git/okfy-dead-locks/`
 when they are ten minutes old, do not change, nobody has them open and every git of this user, stopped ones
 included, is seen to work in another repository. All five move, or none. What `okfy.deadlocks` cannot see it
 does not decide: in a container, on a network file system and on macOS the lock stays, is named in
-`locks`, and the owner removes it. A git on another machine or in a virtual machine that writes to
+`locks`, and nothing is published until the owner removes it. A caller that asks `reconcile` before it makes a plan
+learns of the lock there, and need not make one for nothing. A git on another machine or in a virtual machine that writes to
 this directory over a shared folder is not seen from here: do not share a bundle's `.git` that way.
 
 **Limits on availability.** These hold a healthy bundle too, on purpose: proof is a receipt on the

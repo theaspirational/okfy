@@ -269,9 +269,9 @@ def h_query(t: Target, text: str, type_: str | None = None,
             period_from: str | None = None, period_to: str | None = None,
             sort: str = "relevance", prefix: str | None = None,
             commit: str | None = None, whole_words: bool = False,
-            excerpt_chars: int = 0) -> dict:
-    if t.is_workspace and (prefix is not None or commit is not None):
-        raise ValueError(f"{E_QUERY_SCOPE_WORKSPACE}: prefix and commit name a folder and a "
+            excerpt_chars: int = 0, exclude_prefix: str | None = None) -> dict:
+    if t.is_workspace and (prefix is not None or commit is not None or exclude_prefix is not None):
+        raise ValueError(f"{E_QUERY_SCOPE_WORKSPACE}: prefix, exclude_prefix and commit name a folder and a "
                          "version of one bundle — point the server at a member bundle's own path")
     if passages and commit is not None:
         raise ValueError(f"{q.E_COMMIT}: passages are read from the files, not from a commit "
@@ -295,7 +295,7 @@ def h_query(t: Target, text: str, type_: str | None = None,
                       exclude_type=exclude_type, period_from=period_from,
                       period_to=period_to, sort=sort, prefix=prefix,
                       commit=commit, whole_words=whole_words,
-                      excerpt_chars=excerpt_chars)
+                      excerpt_chars=excerpt_chars, exclude_prefix=exclude_prefix)
         hits = out["results"]
         if hits:
             shown, omitted = render.shape_hits(hits, max_tokens,
@@ -304,7 +304,8 @@ def h_query(t: Target, text: str, type_: str | None = None,
             out["omitted"] = omitted
         else:
             out["omitted"] = []
-            narrowed = any((type_, tag, exclude_type, period_from, period_to, prefix))
+            narrowed = any((type_, tag, exclude_type, period_from, period_to, prefix,
+                            exclude_prefix))
             out["empty_reason"] = _bundle_empty_reason(
                 t, text, expand, include_stale, narrowed, commit)
             out["way_out"] = (

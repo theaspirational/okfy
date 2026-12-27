@@ -115,6 +115,19 @@ def test_whole_words_keeps_versions_ids_and_paths_whole(root):
     assert ids(root, "rc.7") != []
 
 
+@pytest.mark.parametrize("asked", ["bundle-memory/okfy.ts", "extensions/bundle-memory", "acme/agent-host", "5.5", "0.32.0"])
+def test_a_part_of_a_path_or_a_version_without_its_name_is_found(root, asked):
+    bodies(root, path="extensions/bundle-memory/okfy.ts of https://github.com/acme/agent-host with gpt-5.5 on v0.32.0",
+           near="extensions/x/bundle-memory my-bundle-memory/okfy.tsx acme/agent-hosts gpt-5.50 gpt-4.5.5 v0.32.01 TASK-0.32.0.1",
+           parts="extensions bundle memory okfy ts acme agent host 5 0 32")
+    found = ids(root, asked, whole_words=True)
+    assert found[0] == "path" and (found == ["path"] or not any(c.isdigit() for c in asked))
+
+
+def test_a_long_path_has_no_more_forms_than_eight_times_its_length():
+    assert len(compounds("/".join(str(i) for i in range(5000)))) <= 8 * 5000
+
+
 def test_a_compound_of_letters_also_matches_by_its_parts_for_less(root):
     bodies(root, whole="follow-up", parts="follow up", one="follow", none="unfollow upper")
     assert ids(root, "follow-up", whole_words=True) == ["whole", "parts", "one"]
@@ -162,8 +175,18 @@ def test_prefix_searches_one_folder_ranked_on_its_own(root):
     for bad in ("", "/", "/notes", "notes//a", "../x", "notes/./a"):
         with pytest.raises(ValueError, match="E_QUERY_PREFIX"):
             query(b, "garden", prefix=bad)
+    for bad in ("", "/notes"):
+        with pytest.raises(ValueError, match="E_QUERY_PREFIX"):
+            query(b, "garden", exclude_prefix=bad)
     assert handlers.h_query(Target(root), "garden", prefix="none/")["empty_reason"] == "filtered-out"
     assert handlers.h_query(Target(root), "nowhere", prefix="notes/")["empty_reason"] == "no-term-matched"
+
+
+def test_exclude_prefix_leaves_one_folder_out_by_its_name_and_not_its_type(root):
+    write(root, {"notes/a": page(body="garden"), "notes/timeline/x": page(type_="timeline", body="garden"),
+                 "notes/misfiled": page(type_="timeline", body="garden"), "notes/timeline-old/y": page(body="garden")})
+    out = query(Bundle(root), "garden", prefix="notes/", exclude_prefix="notes/timeline")
+    assert sorted(h["id"] for h in out["results"]) == ["notes/a", "notes/misfiled", "notes/timeline-old/y"]
 
 
 # ------------------------------------------------------------ commit

@@ -569,11 +569,30 @@ def _lock_names(ref):
     return "index.lock", "HEAD.lock", "packed-refs.lock", f"{ref}.lock", f"{EPOCH}.lock"
 
 
-def _git_locks(bundle, intent):
+def _locks_there(bundle, ref):
     """git's own lock files that exist now: a live git's, or one that is not proven to be a dead one's."""
-    found = [name for name in _lock_names(intent["ref"]) if os.path.lexists(bundle.root / ".git" / name)
-             and not (name == "index.lock" and _own_index_lock(bundle))]
+    return [name for name in _lock_names(ref) if os.path.lexists(bundle.root / ".git" / name)
+            and not (name == "index.lock" and _own_index_lock(bundle))]
+
+
+def _git_locks(bundle, intent):
+    found = _locks_there(bundle, intent["ref"])
     return {"locks": found} if found else {}
+
+
+def _lasting_locks(bundle):
+    """The locks a publication would stop at now: a dead git's are moved aside, and a live one gets the
+    time `publish` would give it."""
+    try:
+        ref = _branch(bundle)
+    except ValueError:      # no branch is checked out: nothing is published to
+        return []
+    if _locks_there(bundle, ref):
+        move_dead_locks(bundle.root / ".git", _lock_names(ref))
+    deadline = time.monotonic() + INDEX_LOCK_WAIT
+    while (found := _locks_there(bundle, ref)) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return found
 
 
 def _held(op, intent, reason):
@@ -601,7 +620,7 @@ def _outcome(bundle, op, intent, position):
     if position == "not-published":
         return {"error": "E_PUBLICATION_NOT_PUBLISHED", "effect": "refused", "operation_id": op.id,
                 "message": "this attempt did not publish and no longer can; live files were not touched",
-                "outcome": "not-published", "receipts": op.receipts(head(bundle)),
+                "outcome": "not-published", "receipts": op.receipts(head(bundle)), **_git_locks(bundle, intent),
                 "intent": {**intent, "phase": "fenced", "outcome": "not-published"},
                 "way_out": "if receipts is empty, the plan may be staged again and published with a new attempt"}
     return _held(op, intent, "the refs have not moved, but nothing yet stops the attempt from "
@@ -1295,7 +1314,8 @@ def _reconcile(bundle, expected, begun):
     return {"version": 1, "effect": effect, "replayed": replayed, "reason": None,
             "completed": completed, "fragment": fragment, "ledger": after,
             "interrupted": {"command": "not-recorded" if fragment else None,
-                            "missing_proposals": _missing_proposals(bundle)}}
+                            "missing_proposals": _missing_proposals(bundle)},
+            "locks": _lasting_locks(bundle)}
 
 
 def reconcile(bundle, expected):
@@ -1314,9 +1334,11 @@ def reconcile(bundle, expected):
     files that HEAD has and the worktree lacks, with `decision` `not-recorded`, `recorded` (the
     ledger has the row that retired it) or `unknown`. They are not restored, and a decision about one
     cannot simply be repeated: its file is gone. A proposal HEAD never had is not named.
+    `locks` names git's own lock files that stop a publication now, after a dead git's were moved aside
+    and a live one was given five seconds: publish nothing while there is one.
     Never raises, may be repeated with the same `expected`, and quotes no content."""
     return _attempt(bundle, _reconcile, expected, "E_LEDGER_RECONCILE",
-                    ("completed", "fragment", "ledger", "interrupted"))
+                    ("completed", "fragment", "ledger", "interrupted", "locks"))
 
 
 def operation_status(bundle, operation_id, request):
@@ -1371,6 +1393,8 @@ def rebase(bundle, epoch, main):
             new = run_git(bundle.root, "hash-object", "-w", "--stdin", input=_canonical(record),
                           capture_output=True, check=True).stdout.decode("ascii").strip()
             begun = True
+            # No attempt is open whose recover() would do it, and the epoch refuses every new plan.
+            move_dead_locks(bundle.root / ".git", _lock_names(ref))
             _transaction(bundle, lock, "okfy rebase", f"update {EPOCH} {new} {epoch}", f"verify {ref} {main}")
             if _ref(bundle, EPOCH) == new:
                 return answer("rebased")

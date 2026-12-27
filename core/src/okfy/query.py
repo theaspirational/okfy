@@ -203,9 +203,10 @@ def query(bundle: Bundle, text: str, type_: str | None = None, tag: str | None =
           exclude_type: str | list[str] | tuple[str, ...] | None = None,
           period_from: str | None = None, period_to: str | None = None,
           sort: str = "relevance", prefix: str | None = None, commit: str | None = None,
-          whole_words: bool = False, excerpt_chars: int = 0) -> dict:
+          whole_words: bool = False, excerpt_chars: int = 0,
+          exclude_prefix: str | None = None) -> dict:
     """`prefix`: only the concepts of that folder of IDs, which are then the whole
-    corpus for the ranking. `commit`: search that commit of the bundle's repository
+    corpus for the ranking; `exclude_prefix`: none of that one. `commit`: search that commit of the bundle's repository
     and not its files. `whole_words`: a query word with separators (rc.4, TASK-123,
     follow-up) is one word, never its pieces, except that one of letters only also
     counts its parts, for less. `excerpt_chars`: each hit gets an `excerpt` of
@@ -219,6 +220,9 @@ def query(bundle: Bundle, text: str, type_: str | None = None, tag: str | None =
     pool = filter_pool({"concepts": search_entries(bundle, folder)}, type_, tag, include_meta,
                        include_stale, exclude_type=exclude_type, period_from=period_from,
                        period_to=period_to)
+    if exclude_prefix is not None:
+        left_out = folder_prefix(exclude_prefix)
+        pool = [c for c in pool if not c["id"].startswith(left_out)]
     eff = lexicon.expand(lexicon.load_rows(bundle) if expand else [], text)
     hits = search_pool(pool, eff["pins"], eff["expanded_query"], n, raw=text, whole_words=whole_words)
     by_id = {c["id"]: c for c in pool}

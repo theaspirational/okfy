@@ -145,7 +145,7 @@ def build_server(path: Path, journal: Path | None = None,
                    period_from: str | None = None, period_to: str | None = None,
                    sort: str = "relevance", prefix: str | None = None,
                    commit: str | None = None, whole_words: bool = False,
-                   excerpt_chars: int = 0) -> dict:
+                   excerpt_chars: int = 0, exclude_prefix: str | None = None) -> dict:
         """Search this OKFy bundle/workspace. Returns ranked snippets
         (id, type, title, description, score) plus expanded_query + notes.
         On a workspace, results are federated: grouped by role
@@ -223,9 +223,9 @@ def build_server(path: Path, journal: Path | None = None,
         apostrophe inside it may be any of the usual marks. Not every form is
         covered. Other languages match exactly.
 
-        Scope (bundle mode only; a workspace refuses prefix and commit).
-        prefix searches one folder of concept IDs, e.g. notes/, ranked as if
-        it were the whole bundle. commit (a full commit ID) searches the pages
+        Scope (bundle mode only; a workspace refuses prefix, exclude_prefix and
+        commit). prefix searches one folder of concept IDs, e.g. notes/, ranked as
+        if it were the whole bundle; exclude_prefix leaves one out. commit (a full commit ID) searches the pages
         of that commit of the bundle's repository, not the files; a commit or
         page git cannot give whole is refused with E_QUERY_COMMIT. The answer
         repeats prefix and commit as they were applied. whole_words=true reads
@@ -241,7 +241,8 @@ def build_server(path: Path, journal: Path | None = None,
                                  exclude_type=exclude_type,
                                  period_from=period_from, period_to=period_to,
                                  sort=sort, prefix=prefix, commit=commit,
-                                 whole_words=whole_words, excerpt_chars=excerpt_chars)
+                                 whole_words=whole_words, excerpt_chars=excerpt_chars,
+                                 exclude_prefix=exclude_prefix)
         if jrnl is not None and "error" not in out:
             top_ids = handlers.surfaced_ids(out)
             jrnl.write("query", query_sha256=query_sha256(text),
@@ -678,7 +679,7 @@ def build_server(path: Path, journal: Path | None = None,
             """For the host, not for a model. After an interruption, once no publication is
             outstanding: complete a memory ledger that is only a shorter first part of
             HEAD's version, or salvage its torn last fragment, and name what was not
-            recorded. `expected` is the unchanged answer of okfy_publication_ledger. Safe
+            recorded and the git lock files that would stop a publication now. `expected` is the unchanged answer of okfy_publication_ledger. Safe
             to repeat with the same `expected`; restores no proposal, returns no content.
             Returns what `okfy.publication.reconcile` returns."""
             return handlers.safe_call(publication.reconcile, target.bundle, expected)

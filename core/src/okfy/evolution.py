@@ -83,7 +83,8 @@ def minimal_metadata(cid, body):
 def validate_fields(meta):
     for key in ("type", "title", "description"):
         if not isinstance(meta.get(key), str) or not meta[key].strip():
-            refuse(f"expected nonempty text for {key}")
+            # The page's own fault, as the checks of its type are: not a precondition of the operation.
+            raise ValueError(f"{p.E_DIRECT_INVALID}: expected nonempty text for {key} — fix the concept and write again")
         meta[key].encode("utf-8")
     if "evidence" in meta:
         p.check_evidence(meta["evidence"])

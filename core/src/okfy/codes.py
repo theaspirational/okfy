@@ -1551,7 +1551,7 @@ CODES: dict[str, dict] = {
     },
     "E_DIRECT_INVALID": {
         "kind": "error",
-        "summary": "a direct write's resulting concept fails the archetype schema `okfy review accept` applies (the message lists each E_REQUIRED_FIELD / E_REQUIRED_SECTION / ... finding)",
+        "summary": "a direct write's resulting concept fails the archetype schema `okfy review accept` applies (the message lists each E_REQUIRED_FIELD / E_REQUIRED_SECTION / ... finding), or its type, title or description is not nonempty text",
         "way_out": "fix the concept and write again, or file a proposal instead",
     },
     "E_WRITE_CONTENT": {

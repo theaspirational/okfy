@@ -66,8 +66,14 @@ removed it. On Linux `publish` and `recover` now move such a lock to `.git/okfy-
 `/proc` shows that its git cannot be alive; nothing is deleted. A lock that a running or stopped git may
 own always stays. On macOS, in a container and on a network file system the lock stays until the owner removes it.
 `reconcile` does the same and names in `locks` what stays, so a host can wait and not have a plan made that cannot be
-published; a `not-published` answer names them too, and `rebase` no longer stops at a dead git's lock. See
+published; a `not-published` answer names them too, and `rebase` no longer stops at a dead git's lock. A host that takes the answer of
+`reconcile` field by field has to know `locks`: a Connectome Host needs rc.7. See
 [evolutionary memory](docs/evolutionary-memory.md#publishing-by-git-refs-host).
+
+### A page without a title is refused as an invalid page
+
+A write by path or a plan's write whose `type`, `title` or `description` is no text, or empty, answers `E_DIRECT_INVALID`.
+It was `E_MEMORY_OPERATION`, which says that something other than the page has to be put right.
 
 ### A private stdio host can publish through `okfy-mcp`
 

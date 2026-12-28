@@ -918,4 +918,46 @@ cmp -s "$TB/meta/memory.jsonl" "$WORK/torn-before.jsonl" && grep -q 'Second' "$T
   || fail "NEG torn row: the refused refine changed something"
 echo "SMOKE NEG torn row: PASS"
 
+step "path lane: direct.prefixes opens folders, a UUID answers a lost reply"
+PL="$WORK/paths-okf"
+okfy init "$PL" --corpus "$CORPUS" --language en >/dev/null || fail "path lane setup: okfy init"
+python - "$PL" <<'PY' || fail "path lane setup: purpose"
+import sys
+from pathlib import Path
+from okfy import frontmatter
+from okfy.bundle import Bundle
+p = Path(sys.argv[1]) / "meta/purpose.md"
+meta, body = frontmatter.parse(p.read_text())
+meta["direct"] = {"prefixes": ["notes/"], "proposal_only": ["charter"]}
+p.write_text(frontmatter.serialize(meta, body))
+(p.parent.parent / "charter.md").write_text(
+    "---\ntype: Memory\ntitle: Charter\ndescription: What the owner decides.\n---\n\nOwner text.\n")
+from okfy.gitenv import run_git
+run_git(p.parent.parent, "add", "-A", check=True)
+run_git(p.parent.parent, "commit", "-qm", "open notes/", check=True)
+PY
+python - "$PL" <<'PY' || fail "path lane: a write landed where it should not, or did not where it should"
+import sys, uuid
+from okfy_mcp import handlers as h
+from okfy_mcp.resolve import Target
+t, op = Target(sys.argv[1]), str(uuid.uuid4())
+args = dict(actor="codex/1.0", expect_sha256="absent", content="Grain sizes differ.", operation_id=op)
+first = h.h_write(t, "notes/field/sizes", **args)
+assert first["effect"] == "committed" and first["channel"] == "direct", first
+assert h.h_write(t, "notes/field/sizes", **args) == {**first, "replayed": True}
+assert h.h_write(t, "charter", "codex/1.0", h.h_show(t, "charter")["sha256"],
+                 patch=[{"old": "Owner", "new": "Agent"}])["channel"] == "proposal"
+PY
+python - "$PL" <<'PY' || fail "NEG path lane: an id outside the listed folders was written"
+import sys
+from okfy_mcp import handlers as h
+from okfy_mcp.resolve import Target
+try:
+    out = h.h_write(Target(sys.argv[1]), "elsewhere/x", "codex/1.0", "absent", content="No.")
+except ValueError as e:
+    out = {"error": str(e)}
+assert "error" in out, out
+PY
+echo "SMOKE NEG path lane: PASS"
+
 printf '\nSMOKE OK\n'

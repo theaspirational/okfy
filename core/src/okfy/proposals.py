@@ -20,7 +20,7 @@ from okfy import frontmatter, memory
 from okfy.actor import (MAX_ACTOR_CHARS, check_actor, check_owner_actor, owner_actor,
                         utc_now)
 from okfy.bm25 import tokenize
-from okfy.bundle import DRAFT_DIR, PROPOSAL_DIR, RESERVED_DIRS, SKIP_DIRS, Bundle, Concept
+from okfy.bundle import PROPOSAL_DIR, RESERVED_ID_ROOTS, Bundle, Concept
 from okfy.cluster import _alias_keys, _jaccard, _title_key
 from okfy.gitenv import run_git
 from okfy.ids import IDENTITY_KEYS, carries_okf_id, new_id as mint_id
@@ -28,10 +28,10 @@ from okfy.package import append_log
 from okfy.pathscope import path_scope_problems
 from okfy.sourcemap import cited_span
 from okfy.transcript_lint import _SEGMENT
-from okfy.validate import (LINK_RE, Report, _check_archetype, _declared_types,
+from okfy.validate import (LINK_RE, PathPolicy, Report, _check_archetype, _declared_types,
                            _index_mode, _norm, _shard_files, _source_checker,
-                           archetype_applies, direct_policy, ledger_prefix_check,
-                           resolve_link, review_due_date)
+                           archetype_applies, checked_direct_policy, ledger_prefix_check,
+                           resolve_link, review_due_date, review_path_policy)
 
 ACTIONS = {"create", "update", "delete", "supersede", "flag", "gap"}
 # v0.24 (a): a flag's --type — closed, like ACTIONS itself: an unrecognised
@@ -192,15 +192,26 @@ def query_hash(q: str) -> str:
 
 
 @contextlib.contextmanager
-def review_lock(bundle: Bundle):
+def review_lock(bundle: Bundle, *, direct=False, guard=True):
     """One accept or reject at a time per bundle. The base check and the write
     must be one step: checked apart, two accepts from the same base can both
     pass the check and the second still erases the first.
 
     The lock lives beside the retrieval cache, which is already gitignored —
-    an untracked lock under proposals/ would dirty every bundle's worktree."""
+    an untracked lock under proposals/ would dirty every bundle's worktree.
+
+    `direct`: for a direct or structural write, which refuses any broken lane.
+    `guard=False` skips the `direct` policy, for `one_writer`'s verbs: they
+    never needed a valid one, and `refine` is how an owner repairs a broken one."""
     from okfy.index import index_path
     lock = index_path(bundle).parent / "review.lock"
+    # A broken type-only lane can still be reviewed, but a direct operation
+    # must refuse it before even opening the lock file.
+    policy = (None if not guard else checked_direct_policy(bundle) if direct
+              else review_path_policy(bundle))
+    if isinstance(policy, PathPolicy):
+        from okfy.evolution import regular_path
+        regular_path(bundle, lock)
     lock.parent.mkdir(parents=True, exist_ok=True)
     with open(lock, "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
@@ -273,7 +284,7 @@ def one_writer(verb):
     def locked(bundle, *args, **kw):
         if not isinstance(bundle, Bundle) or not (bundle.root / ".git").exists():
             return verb(bundle, *args, **kw)
-        with review_lock(bundle):
+        with review_lock(bundle, guard=False):
             _refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE)
             return verb(bundle, *args, **kw)
     return locked
@@ -452,14 +463,6 @@ def _kebab(s: str) -> str:
 # that fails this regex can never spell `..`, an empty path piece, or
 # anything but ASCII lower-kebab, so those are refused for free.
 _ID_SEGMENT_RE = re.compile(rf"^{_SEGMENT}$")
-# The bundle's own reserved/generated top levels (bundle.RESERVED_DIRS,
-# `okfy package`-owned) and dot-dirs (bundle.SKIP_DIRS), plus the three
-# OKF-owned top levels concept discovery itself special-cases: `meta/` (bundle
-# config, never a concept), `proposals/` (open proposals — a concept "in"
-# proposals/ would read back as an open proposal, not an accepted one) and
-# `drafts/` (pre-review extraction output, skipped by iter_md_files unless
-# asked for).
-RESERVED_ID_ROOTS = {"meta", PROPOSAL_DIR, DRAFT_DIR} | RESERVED_DIRS | SKIP_DIRS
 
 
 def _validate_write_id(bundle: Bundle, cid: str | None, *, flag: str) -> str:
@@ -562,7 +565,7 @@ ACTOR_TRAILER = "Okfy-Actor"
 
 
 def _commit(bundle: Bundle, paths: list[str], message: str,
-            actor: str | None = None) -> None:
+            actor: str | None = None, *, scoped: bool = False) -> None:
     """Sanctioned mutator commit: --no-verify past the policy hook. Silently
     skipped when the bundle has no own git repo (embed bundles ride the corpus
     PR flow instead). Paths are staged one by one with check=False: a deleted
@@ -590,12 +593,14 @@ def _commit(bundle: Bundle, paths: list[str], message: str,
     owner acting through their own git identity, which stays the author; the
     committer is always whoever runs the process."""
     if not (bundle.root / ".git").exists():
+        if scoped:
+            raise ValueError("memory mutations require a standalone repository")
         return
     from okfy.ledger import LEDGER
     _refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE, *([LEDGER] if LEDGER in paths else []))
     for p in paths:
         run_git(bundle.root, "add", "-A", "--", p,
-               check=False, capture_output=True)
+               check=scoped, capture_output=True)
     # Nothing staged (e.g. rejecting a never-committed proposal touched no
     # tracked file) is benign — skip. A real commit failure must NOT be
     # swallowed: the mutation is already on disk, and leaving it uncommitted
@@ -612,7 +617,8 @@ def _commit(bundle: Bundle, paths: list[str], message: str,
         # NUL would make `git commit` fail after the files were written.
         actor = "".join(c if c.isprintable() and not c.isspace() else "?"
                         for c in actor)[:MAX_ACTOR_CHARS]
-        message = f"{message}\n\n{ACTOR_TRAILER}: {actor}"
+        separator = "\n" if scoped else "\n\n"
+        message = f"{message}{separator}{ACTOR_TRAILER}: {actor}"
         if not actor.startswith("human:"):
             # The email is built from word characters only, so the actor can
             # never choose it; `<` and `>` would end the name early.
@@ -620,7 +626,7 @@ def _commit(bundle: Bundle, paths: list[str], message: str,
             name = re.sub(r"[<>]", "", actor)
             author = [f"--author={name} <{slug}@okfy.invalid>"]
     run_git(bundle.root, "commit", "-q", "--no-verify", *author, "-m", message,
-           check=True, capture_output=True)
+           *(["--", *paths] if scoped else []), check=True, capture_output=True)
 
 
 def propose(bundle: Bundle, meta: dict, body: str, target: str | None = None,
@@ -737,6 +743,10 @@ def _prepare_proposal(bundle: Bundle, meta: dict, body: str, target: str | None 
     silently clobber the first at materialize time. `sibling_gap_open_count`
     is how many earlier OK gap entries in this same batch, by this same
     actor, `_gate`'s on-disk GAP_CAP count cannot see yet."""
+    policy = review_path_policy(bundle)
+    if policy is not None:
+        from okfy.evolution import proposal_targets, regular_path
+        proposal_targets(bundle, policy, "update" if extends else action, extends or target, new_id)
     if extends is not None:
         extends = _validate_write_id(bundle, extends, flag="extends")
         if bundle.get(extends) is None:
@@ -804,6 +814,8 @@ def _prepare_proposal(bundle: Bundle, meta: dict, body: str, target: str | None 
     old_env: dict = {}
     if supersedes is not None:
         old_proposal = _load_proposal(bundle, supersedes)
+        if policy is not None:
+            regular_path(bundle, old_proposal.path)
         old_env = old_proposal.meta.get("proposal") or {}
         old_actor = (old_proposal.meta.get("generated") or {}).get("by")
         old_target = old_env.get("target")
@@ -924,6 +936,22 @@ def _materialize_proposal(bundle: Bundle, prepared: dict) -> Path:
     materializes (see its `claimed_supersedes` tracking), so this should
     never actually be missing, but a write half that trusts that from a
     second, unrelated code path is the one that stayed broken."""
+    path = prepared["path"]
+    if review_path_policy(bundle) is not None:
+        from okfy.evolution import regular_path
+        regular_path(bundle, path)
+        regular_path(bundle, bundle.root / memory.MEMORY_FILE)
+        try:
+            return _store_proposal(bundle, prepared)
+        except Exception as exc:
+            # The native proposal queue is not committed at file time. A
+            # failed append/unlink can have effects; no direct-write receipt.
+            raise ValueError("E_MEMORY_UNCERTAIN: proposal persistence interrupted "
+                             "— inspect the proposal queue and ledger before retrying") from exc
+    return _store_proposal(bundle, prepared)
+
+
+def _store_proposal(bundle: Bundle, prepared: dict) -> Path:
     path = prepared["path"]
     path.parent.mkdir(exist_ok=True)
     path.write_text(frontmatter.serialize(prepared["meta"], prepared["body"]),
@@ -1745,7 +1773,7 @@ def list_proposals(bundle: Bundle) -> list[dict]:
 
 def _load_proposal(bundle: Bundle, proposal_id: str) -> Concept:
     c = bundle.get(proposal_id)
-    if c is None or not proposal_id.startswith(f"{PROPOSAL_DIR}/"):
+    if c is None or c.id != proposal_id or not c.id.startswith(f"{PROPOSAL_DIR}/"):
         raise KeyError(f"proposal not found: {proposal_id}")
     return c
 
@@ -1897,6 +1925,13 @@ def _accept(bundle: Bundle, proposal_id: str, archetype=None, *,
     # look like one.
     target = env.get("target") or (
         c.id.removeprefix(f"{PROPOSAL_DIR}/") if action not in ("flag", "gap") else None)
+    policy = review_path_policy(bundle)
+    if policy is not None:
+        from okfy.evolution import proposal_targets, regular_path
+        regular_path(bundle, c.path)
+        proposal_targets(bundle, policy, action, env.get("target"), env.get("new_id"))
+        for rel in ("log.md", memory.MEMORY_FILE, *(["meta/lexicon.md"] if action == "gap" else [])):
+            regular_path(bundle, bundle.root / rel)
     existing = bundle.get(target)
 
     # Exempt by construction: a proposal filed before v0.23 carries no base, so
@@ -2173,6 +2208,10 @@ def _reject(bundle: Bundle, proposal_id: str, reason: str = "", *,
     # re-checks as the backstop.
     _refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE)
     _refuse_damaged_tail(bundle, "a review reject")
+    if review_path_policy(bundle) is not None:
+        from okfy.evolution import regular_path
+        for path in (c.path, bundle.root / "log.md", bundle.root / memory.MEMORY_FILE):
+            regular_path(bundle, path)
     c.path.unlink()
     reject_action = env.get("action", "create")
     # A gap's tombstone is keyed on the NORMALIZED QUERY (see propose()'s
@@ -2316,6 +2355,12 @@ def propose_checked(bundle: Bundle, meta: dict, body: str, target: str,
     for a create). Check and filing share one `review_lock`, so the
     `base_sha256` the proposal records is the base the author actually saw."""
     with review_lock(bundle):
+        policy = review_path_policy(bundle)
+        if policy is not None:
+            from okfy.evolution import proposal_targets
+            if kw.get("extends") is not None:
+                target, action = kw["extends"], "update"
+            proposal_targets(bundle, policy, action, target, kw.get("new_id"))
         _path, raw, current = _base_capture(bundle, target)
         _refuse_base_moved(target, expect_sha256, current)
         # The author was told to send owner fields back as they read them. A
@@ -2364,9 +2409,10 @@ def _atomic_write(path: Path, data: bytes) -> None:
 def write_direct(bundle: Bundle, concept_id: str, *, actor: str, expect_sha256: str,
                  text: str | None = None, patch: list[dict] | None = None,
                  note: str = "", observed: dict | None = None,
-                 archetype=None) -> dict:
+                 archetype=None, evidence=None, operation_id=None) -> dict:
     """An AGENT's write that lands without review — only for a concept whose
-    type `meta/purpose.md` lists under `direct.types`. Everything else is
+    type `meta/purpose.md` lists under `direct.types`, or whose path is in
+    a configured direct prefix. In type routing, anything outside the lane is
     refused with `E_DIRECT_LANE` (or `E_DIRECT_DISABLED` when the bundle
     declares no lane) and belongs in `propose`.
 
@@ -2418,21 +2464,33 @@ def write_direct(bundle: Bundle, concept_id: str, *, actor: str, expect_sha256: 
                 f"{E_DIRECT_TARGET}: a patch edits an existing concept's body, "
                 f"and expect_sha256={ABSENT!r} says {concept_id} does not "
                 "exist — pass content to create it")
-    with review_lock(bundle):
+    with review_lock(bundle, direct=True):
         return _write_direct(bundle, concept_id, actor, expect_sha256, text, hunks,
-                             note, observed, archetype, create)
+                             note, observed, archetype, create, evidence, operation_id)
 
 
 def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: str,
                   text: str | None, hunks: list[dict] | None, note: str,
-                  observed: dict | None, archetype, create: bool) -> dict:
+                  observed: dict | None, archetype, create: bool, evidence, operation_id) -> dict:
     propose_instead = "file a proposal instead (okfy propose / okfy_propose)"
-    types, problems = direct_policy(bundle.purpose())
-    if problems:
-        raise ValueError(f"{problems[0][0]}: meta/purpose.md: {problems[0][1]}")
-    if types is None:
+    policy = checked_direct_policy(bundle)
+    by_path = isinstance(policy, PathPolicy)
+    if operation_id is not None and (not by_path or concept_id in policy.proposal_only):
+        raise ValueError("operation_id is only supported for direct memory operations")
+    if by_path:
+        from okfy import evolution
+        if concept_id in policy.proposal_only:
+            evolution.regular_path(bundle, bundle.root / f"{concept_id}.md")
+            raise ValueError(f"{E_DIRECT_LANE}: {concept_id} is proposal-only — {propose_instead}")
+        evolution.ordinary_path(bundle, policy, concept_id)
+        operation = evolution.Operation(bundle, policy, operation_id, {
+            "write": concept_id, "base": expect_sha256, "actor": actor,
+            "text": text, "patch": hunks, "note": note, "evidence": evidence})
+        if operation.result:
+            return operation.write_result(concept_id)
+    elif policy is None:
         raise ValueError(
-            f"{E_DIRECT_DISABLED}: this bundle lists no `direct.types` in "
+            f"{E_DIRECT_DISABLED}: this bundle defines no direct lane in "
             f"meta/purpose.md, so nothing lands without review — {propose_instead}")
     if str(concept_id).split("/")[0] in RESERVED_ID_ROOTS:
         raise ValueError(
@@ -2454,14 +2512,18 @@ def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: st
                 "(it resolves to another path) — use the id the concept was "
                 "read under")
         before, before_body = frontmatter.parse(_text(raw))
-        if before.get("type") not in types:
+        if not by_path and before.get("type") not in policy:
             raise ValueError(
                 f"{E_DIRECT_LANE}: {concept_id} has type {before.get('type')!r}, "
-                f"which is not in direct.types {types} — {propose_instead}")
+                f"which is not in direct.types {policy} — {propose_instead}")
     _refuse_base_moved(concept_id, expect_sha256, current)
 
     if hunks is not None:
         meta, body = dict(before), _apply_patch(before_body, hunks)
+    elif by_path and not text.startswith("---"):
+        meta, body = dict(before), text
+        if create:
+            meta = evolution.minimal_metadata(concept_id, body)
     else:
         try:
             meta, body = frontmatter.parse(text)
@@ -2479,17 +2541,11 @@ def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: st
         # of any other type is an error the moment it lands. Refusing it here
         # beats the alternative — the lane check below would send it to a
         # proposal, invisible to search, that validate rejects once accepted.
-        allowed, source, declared = _declared_types(bundle, None)
-        if declared and str(meta.get("type")) not in allowed:
-            raise ValueError(
-                f"E_UNKNOWN_TYPE: the new concept has type {meta.get('type')!r}, "
-                f"which is not in {source} {sorted(allowed)} — use one of those "
-                "(a new kind of thing is usually a tag on an existing type), or "
-                "ask the owner to declare the type in meta/extraction-plan.md")
-        if meta.get("type") not in types:
+        check_new_type(bundle, meta)
+        if not by_path and meta.get("type") not in policy:
             raise ValueError(
                 f"{E_DIRECT_LANE}: the new concept has type {meta.get('type')!r}, "
-                f"which is not in direct.types {types} — {propose_instead}")
+                f"which is not in direct.types {policy} — {propose_instead}")
     if not create and meta.get("type") != before.get("type"):
         raise ValueError(
             f"{E_DIRECT_RETYPE}: this write changes {concept_id}'s type from "
@@ -2522,23 +2578,15 @@ def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: st
     if create and carries_okf_id(concept_id):
         meta["okf_id"] = mint_id()
 
-    _refuse_scan(concept_id, _collect_scan_strings(
-        meta, body, note=note, target=concept_id, patch_hunks=hunks))
-    _check_proposal_sources(bundle, meta)
-    if callable(archetype):
-        archetype = archetype()
-    if archetype is not None and archetype_applies(concept_id):
-        r = Report()
-        _check_archetype(Concept(concept_id, path, meta, body), archetype, r)
-        if not r.ok:
-            raise ValueError(
-                f"{E_DIRECT_INVALID}: "
-                + "; ".join(f"{f.code}: {f.message}" for f in r.errors)
-                + f" — fix the concept and write again, or {propose_instead}")
-    refusal = _path_scope_refusal(concept_id, meta)
-    if refusal:
-        raise ValueError(f"{E_DIRECT_INVALID}: {refusal} — fix the concept and write "
-                         f"again, or {propose_instead}")
+    if by_path:
+        if evidence is not None:
+            meta["evidence"] = check_evidence(evidence)
+        evolution.validate_fields(meta)
+    validate_direct_document(bundle, concept_id, path, meta, body, note, hunks, archetype)
+    if by_path:
+        data = frontmatter.serialize(meta, body).encode("utf-8")
+        operation.apply("write", actor, {concept_id: (raw, data)}, note, observed)
+        return operation.write_result(concept_id)
     _refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE)
     # The row this write appends must stay readable beside the others: a line
     # the ledger reader cannot parse is refused here, before anything is
@@ -2575,6 +2623,37 @@ def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: st
     return {"persisted": True, "channel": "direct", "id": concept_id,
             "action": action, "sha256": hashlib.sha256(data).hexdigest(),
             "origin": "agent-direct"}
+
+
+def check_new_type(bundle, meta):
+    allowed, source, declared = _declared_types(bundle, None)
+    if declared and str(meta.get("type")) not in allowed:
+        raise ValueError(
+            f"E_UNKNOWN_TYPE: the new concept has type {meta.get('type')!r}, "
+            f"which is not in {source} {sorted(allowed)} — use one of those "
+            "(a new kind of thing is usually a tag on an existing type), or "
+            "ask the owner to declare the type in meta/extraction-plan.md")
+
+
+def validate_direct_document(bundle, concept_id, path, meta, body, note, hunks, archetype):
+    propose_instead = "file a proposal instead (okfy propose / okfy_propose)"
+    _refuse_scan(concept_id, _collect_scan_strings(
+        meta, body, note=note, target=concept_id, patch_hunks=hunks))
+    _check_proposal_sources(bundle, meta)
+    if callable(archetype):
+        archetype = archetype()
+    if archetype is not None and archetype_applies(concept_id):
+        r = Report()
+        _check_archetype(Concept(concept_id, path, meta, body), archetype, r)
+        if not r.ok:
+            raise ValueError(
+                f"{E_DIRECT_INVALID}: "
+                + "; ".join(f"{f.code}: {f.message}" for f in r.errors)
+                + f" — fix the concept and write again, or {propose_instead}")
+    refusal = _path_scope_refusal(concept_id, meta)
+    if refusal:
+        raise ValueError(f"{E_DIRECT_INVALID}: {refusal} — fix the concept and write "
+                         f"again, or {propose_instead}")
 
 
 STALE_FIELDS = ("stale", "stale_reason", "stale_since")

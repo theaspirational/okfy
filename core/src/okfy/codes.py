@@ -78,15 +78,35 @@ CODES: dict[str, dict] = {
         "summary": 'meta/purpose.md `write_policy` is not exactly "proposals" or "direct"',
         "way_out": "set write_policy to exactly one of the two literals — the pre-commit hook matches the literal, so a near-miss disables the gate silently",
     },
+    "E_MEMORY_OPERATION": {
+        "kind": "error",
+        "summary": "a path-routed memory mutation failed a precondition",
+        "way_out": "check the reported path, operation, receipt or expected bases",
+    },
+    "E_MEMORY_REPOSITORY": {
+        "kind": "error",
+        "summary": "a memory operation could not check its standalone Git repository",
+        "way_out": "inspect the repository before retrying",
+    },
+    "E_MEMORY_ROLLBACK": {
+        "kind": "error",
+        "summary": "memory mutation failed; the before-images were restored at unchanged HEAD",
+        "way_out": "inspect the bundle repository before retrying",
+    },
+    "E_MEMORY_UNCERTAIN": {
+        "kind": "error",
+        "summary": "memory persistence, rollback or the committed receipt could not be confirmed",
+        "way_out": "stop writes and inspect the worktree, index, ledger and commit history before retry",
+    },
     "E_DIRECT_POLICY": {
         "kind": "error",
-        "summary": "meta/purpose.md declares a `direct` block but write_policy is not `proposals`, so the block does nothing",
-        "way_out": "remove `direct`, or set write_policy: proposals",
+        "summary": "meta/purpose.md is unavailable or declares incompatible write policies or invalid path rules",
+        "way_out": "restore a readable meta/purpose.md with the intended policy; use disjoint path rules or a type list under write_policy: proposals",
     },
     "E_DIRECT_KEY": {
         "kind": "error",
-        "summary": "meta/purpose.md `direct` is not a mapping, or has a key other than `types`",
-        "way_out": "write it as `direct: {types: [<type>, ...]}` and remove any other key",
+        "summary": "meta/purpose.md `direct` is not a mapping, or has an unknown key",
+        "way_out": "choose direct.types or direct.prefixes (optionally with direct.proposal_only); remove unknown keys",
     },
     "E_DIRECT_TYPE": {
         "kind": "error",
@@ -1412,12 +1432,12 @@ CODES: dict[str, dict] = {
     },
     "E_DIRECT_DISABLED": {
         "kind": "error",
-        "summary": "a direct write (`okfy write`, core write_direct) was sent to a bundle whose meta/purpose.md lists no `direct.types`",
+        "summary": "a direct write (`okfy write`, core write_direct) was sent to a bundle whose meta/purpose.md does not declare a direct lane",
         "way_out": "file a proposal instead (okfy propose / okfy_propose); MCP okfy_write does this by itself",
     },
     "E_DIRECT_LANE": {
         "kind": "error",
-        "summary": "a direct write targets a concept whose type is not in `direct.types`, or an id under a reserved directory (meta/, proposals/, drafts/, index/, protocols/)",
+        "summary": "a direct write targets a concept whose type is not in `direct.types`, an exact proposal-only ID, or an id under a reserved directory (meta/, proposals/, drafts/, index/, protocols/)",
         "way_out": "file a proposal instead (okfy propose / okfy_propose); MCP okfy_write does this by itself",
     },
     "E_DIRECT_TARGET": {
@@ -1437,7 +1457,7 @@ CODES: dict[str, dict] = {
     },
     "E_DIRECT_INVALID": {
         "kind": "error",
-        "summary": "a direct write's resulting concept fails the archetype schema `okfy review accept` applies (the message lists each E_REQUIRED_FIELD / E_REQUIRED_SECTION / ... finding)",
+        "summary": "a direct write's resulting concept fails the archetype schema `okfy review accept` applies (the message lists each E_REQUIRED_FIELD / E_REQUIRED_SECTION / ... finding), or its type, title or description is not nonempty text",
         "way_out": "fix the concept and write again, or file a proposal instead",
     },
     "E_WRITE_CONTENT": {

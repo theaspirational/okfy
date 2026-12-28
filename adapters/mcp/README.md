@@ -2,7 +2,7 @@
 
 An isolated adapter that exposes one OKF Bundle (or a federation Workspace) to
 any [MCP](https://modelcontextprotocol.io) client over **stdio**. It imports the
-`okfy` core in-process and wraps eleven handlers as MCP tools: nine read tools
+`okfy` core in-process and normally wraps eleven handlers as MCP tools: nine read tools
 (`okfy_query`, `okfy_show`, `okfy_links`, `okfy_overview`, `okfy_fresh`, `okfy_diff`,
 `okfy_history`, `okfy_changes` and the pre-edit lookup `okfy_preedit`), one proposals-only write tool (`okfy_propose`), and
 `okfy_write`, which lands at once only for the concept
@@ -11,6 +11,11 @@ a remote agent can both *consume* a bundle and *enrich* it, with the human revie
 left intact wherever the owner has not said otherwise. (The CLI `okfy write` does not
 fall back: for a type the owner did not open it exits 2, `E_DIRECT_LANE`, or
 `E_DIRECT_DISABLED` when the bundle lists none.)
+
+**Opt-in alternative:** [Path-routed agent memory](../../docs/path-routed-memory.md)
+replaces type routing with owner-configured directory prefixes and exact
+proposal-only concept IDs. It adds committed operation receipts. The default tool and result descriptions below describe
+bundles **without** a path policy.
 
 This is a **separate package**. The MCP SDK lives here, never in core: the OKFy
 core stays PyYAML-only and portable, and the daemon carries the SDK weight in
@@ -93,8 +98,8 @@ concept type listed under `direct.types` in `meta/purpose.md`. A bundle with no
 `direct` block has no such lane — every `okfy_write` there becomes a proposal —
 so the guarantee holds for it exactly as before. The fallback is this adapter's:
 the CLI `okfy write` refuses the same call (exit 2, `E_DIRECT_LANE` or
-`E_DIRECT_DISABLED`) and writes nothing, and on a workspace directory it reads
-the workspace as a bundle with no lane (`E_DIRECT_DISABLED`). There is no `okfy_validate` tool —
+`E_DIRECT_DISABLED`) and writes nothing. It requires a readable bundle policy; point it
+at a member bundle, not the workspace. There is no `okfy_validate` tool —
 validation is a maintainer operation, not a consumption one.
 
 ## The read contract is additive only

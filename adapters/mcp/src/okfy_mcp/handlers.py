@@ -902,6 +902,17 @@ def h_propose(t: Target, target: str, action: str, note: str,
         if env is None:
             raise
         return env
+    try:
+        return _proposal_reply(t, path, meta, distinct_from)
+    except Exception:
+        # The call to core succeeded; do not turn a subsequent presentation
+        # failure (e.g. owner consumed the file) into a "nothing written" error.
+        return {"proposal": t.bundle.concept_id(path), "persisted": True,
+                "path": path.relative_to(t.bundle.root).as_posix(),
+                "warnings": ["proposal filed; could not read back review details"]}
+
+
+def _proposal_reply(t, path, meta, distinct_from):
     c = t.bundle.get(t.bundle.concept_id(path))
     env = c.meta.get("proposal") or {}
     near = env.get("near") or []
@@ -954,9 +965,9 @@ def _schema(bundle):
 def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
             content: str | None = None, patch: list[dict] | None = None,
             note: str = "", evidence: dict | None = None,
-            session: Session | None = None) -> dict:
+            session: Session | None = None, operation_id: str | None = None) -> dict:
     """Write a concept against the sha256 the agent read. The bundle's
-    `direct.types` decides where it goes, not the agent: a type in the direct
+    write policy decides where it goes, not the agent. With type routing, a type in the direct
     lane lands at once (`channel: "direct"`, with the new file's `sha256`);
     anything else — and any bundle with no lane at all — is filed as a
     proposal through `h_propose` (`channel: "proposal"`), against the same
@@ -966,7 +977,7 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
     Every other refusal comes back as `{error, message, way_out}` and nothing
     is written; `E_WRITE_BASE_MOVED` also carries `current_sha256` and, from
     git, `changed_by`, `changed_at` and `commit` of the write that moved it.
-    `evidence` is used only by the proposal fallback (default
+    In type routing, `evidence` is used only by the proposal fallback (default
     `agent-inference`). The ledger row of a direct write records, from this
     process's own session trace, whether the concept was shown here
     (`target_shown`) and at this very sha256 (`base_shown`)."""
@@ -987,6 +998,7 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
         out = proposals.write_direct(
             t.bundle, concept_id, actor=actor, expect_sha256=expect_sha256,
             text=content or None, patch=patch, note=note, observed=observed,
+            evidence=evidence, operation_id=operation_id,
             archetype=functools.partial(_schema, t.bundle))
     except ValueError as e:
         env = _refusal_envelope(e)
@@ -1005,6 +1017,8 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
                         patch=patch, session=session, expect_sha256=expect_sha256)
         if "error" not in out:
             out["channel"] = "proposal"
+        return out
+    if "error" in out:
         return out
     return {"proposal": None, "path": f"{concept_id}.md", **out}
 

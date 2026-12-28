@@ -1,6 +1,8 @@
 """Retrieval: lexicon-expanded BM25 over the index (ADR-0013). Accepted lexicon
 rows pin their maps_to concepts first (via: lexicon); BM25 over the expanded
 query fills the rest. Stale concepts stay visible but marked — no demotion."""
+from collections.abc import Container
+
 from okfy import frontmatter, lexicon
 from okfy.bm25 import BM25, matched, query_terms, tokenize
 from okfy.bundle import Bundle, CommittedBundle, Concept, page_text
@@ -161,8 +163,12 @@ def domain_tokens(pool: list[dict], text: str) -> frozenset[str]:
     return frozenset()
 
 
+def _words_of(c: dict) -> set[str]:
+    return {*c["tokens"], *c.get("compounds", ())}
+
+
 def search_pool(pool: list[dict], pins: list[str], text: str, n: int,
-                raw: str | None = None) -> list[dict]:
+                raw: str | None = None, whole_words: bool = False, folders: Container[str] = ()) -> list[dict]:
     """Pinned concepts first (via: lexicon, no score); BM25 over the rest of
     the pool fills the remainder of n. Pins outside the pool are dropped.
     Every hit carries `matched_terms`: the query's terms (stopwords dropped
@@ -171,16 +177,18 @@ def search_pool(pool: list[dict], pins: list[str], text: str, n: int,
     aliases, tags, description or body — in any form okfy.words knows. `raw`
     is the user's own query when `text` is its expansion: the whole-query name
     check compares the words the user typed, not what a lexicon or crosswalk
-    appended."""
+    appended. `folders`: the top folders of the whole bundle, whatever the pool
+    holds: a query word that starts with one is a path, not prose."""
     by_id = {c["id"]: c for c in pool}
-    qt = query_terms(text, domain_tokens(pool, text if raw is None else raw))
+    qt = query_terms(text, domain_tokens(pool, text if raw is None else raw), whole_words)
     results = [dict(_hit(by_id[p]), via="lexicon") for p in pins if p in by_id][:n]
     rest = [c for c in pool if c["id"] not in set(pins)]
-    bm = BM25([c["tokens"] for c in rest])
+    bm = BM25([c["tokens"] for c in rest],
+              compounds=[c.get("compounds", []) for c in rest] if whole_words else None)
     results += [_hit(rest[i], round(s, 3))
-                for i, s in bm.search(qt, max(0, n - len(results)))]
+                for i, s in bm.search(qt, max(0, n - len(results)), folders)]
     for h in results:
-        h["matched_terms"] = sorted({t.text for t in matched(qt, set(by_id[h["id"]]["tokens"]))})
+        h["matched_terms"] = sorted({t.text for t in matched(qt, _words_of(by_id[h["id"]]), folders)})
     return results
 
 
@@ -190,10 +198,13 @@ def query(bundle: Bundle, text: str, type_: str | None = None, tag: str | None =
           exclude_type: str | list[str] | tuple[str, ...] | None = None,
           period_from: str | None = None, period_to: str | None = None,
           sort: str = "relevance", prefix: str | None = None, commit: str | None = None,
+          whole_words: bool = False,
           exclude_prefix: str | None = None) -> dict:
     """`prefix`: only the concepts of that folder of IDs, which are then the whole
     corpus for the ranking; `exclude_prefix`: none of that one. `commit`: search that commit of the bundle's repository
-    and not its files. The answer repeats `prefix` and `commit`, so a caller
+    and not its files. `whole_words`: a query word with separators (rc.4, TASK-123,
+    follow-up) is one word, never its pieces, except that one of letters only also
+    counts its parts, for less. The answer repeats `prefix` and `commit`, so a caller
     can tell an OKFy that did not know them."""
     if sort not in SORTS:           # refuse before any work is done
         raise ValueError(f"{E_PERIOD}: sort {sort!r} is not one of {', '.join(SORTS)}")
@@ -207,7 +218,8 @@ def query(bundle: Bundle, text: str, type_: str | None = None, tag: str | None =
         left_out = folder_prefix(exclude_prefix)
         pool = [c for c in pool if not c["id"].startswith(left_out)]
     eff = lexicon.expand(lexicon.load_rows(bundle) if expand else [], text)
-    hits = search_pool(pool, eff["pins"], eff["expanded_query"], n, raw=text)
+    hits = search_pool(pool, eff["pins"], eff["expanded_query"], n, raw=text, whole_words=whole_words,
+                       folders=bundle.folders())
     for h in hits:
         page_facts(bundle, h)
     return {"results": sort_hits(hits, sort),

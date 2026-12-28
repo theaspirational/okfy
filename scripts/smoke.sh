@@ -947,4 +947,20 @@ for asked in ("цінність", "підпис", "столиця"):
 PY
 echo "SMOKE NEG word forms: PASS"
 
+step "okfy_query whole_words: a version, an id and a path are one word"
+printf -- '---\ntype: Note\ntitle: d\ndescription: d\n---\n\nShipped v0.32.0-rc.4 for TASK-123, see site/docs/setup.md.\n' > "$NR/notes/release.md"
+printf -- '---\ntype: Note\ntitle: d\ndescription: d\n---\n\nThe rc 4 and rc.40, task 123, docs setup.\n' > "$NR/notes/pieces.md"
+python - "$NR" <<'PY' || fail "whole_words matched the pieces of a word, or missed the word"
+import sys
+from okfy.bundle import Bundle
+from okfy.query import query
+def found(text, **kw):
+    return sorted(h["id"] for h in query(Bundle(sys.argv[1]), text, **kw)["results"])
+for asked in ("rc.4", "TASK-123", "docs/setup.md"):
+    assert found(asked, whole_words=True) == ["notes/release"], asked
+    assert "notes/pieces" in found(asked), asked      # without the flag, by its pieces as before
+assert found("rc.7", whole_words=True) == []          # NEG
+PY
+echo "SMOKE NEG whole words: PASS"
+
 printf '\nSMOKE OK\n'

@@ -858,4 +858,24 @@ assert len(found) == 2 and "no-such-day" in str(found) and "list-as-key" in str(
 PY
 echo "SMOKE NEG yaml: PASS"
 
+step "okfy_overview(listing=true): a concept nobody has packaged yet is listed"
+printf -- '---\ntype: GlossaryTerm\ntitle: Vega\ndescription: Sensitivity to volatility.\naliases: [vega]\n---\n\nVega.\n' \
+  > "$BUNDLE/glossary/vega.md"
+printf -- '---\ntype: GlossaryTerm\ntitle: 7\n---\n\nA number for a title.\n' > "$BUNDLE/glossary/not-listable.md"
+python - "$BUNDLE" <<'PY' || fail "the live listing did not say what is on disk"
+import sys
+from okfy_mcp.handlers import h_overview, h_show
+from okfy_mcp.resolve import Target
+t = Target(sys.argv[1])
+assert "glossary/vega" not in h_overview(t)["index"]
+live = h_overview(t, listing=True, max_items=1000)
+by_id = {c["id"]: c for c in live["concepts"]}
+assert by_id["glossary/vega"]["sha256"] == h_show(t, concept_id="glossary/vega")["sha256"], live
+# A page it cannot list is named, so a short listing is never taken for a whole one.
+assert live["unreadable"] == ["glossary/not-listable"] and live["total"] == len(by_id), live
+page = h_overview(t, listing=True, max_items=1)
+assert page["next_offset"] == 1 and page["listing_sha256"] == live["listing_sha256"], page
+PY
+rm "$BUNDLE/glossary/vega.md" "$BUNDLE/glossary/not-listable.md"
+
 printf '\nSMOKE OK\n'

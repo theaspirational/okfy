@@ -169,7 +169,7 @@ those instead; a workspace refuses both write tools, `E_WRITE_WORKSPACE`).
 default true); `okfy_show` takes a `section` heading and a `max_chars` cap, and
 `okfy_overview` a `max_items` / `max_chars` cap, `shard` to read a generated
 index shard (`index/<dir>.md` of a `--shard-index` bundle) and `offset` to
-continue a cut page from the `next_offset` it returned (a root or shard response also carries `stale` when the generated view no longer matches what `okfy package` recorded) — every capped response
+continue a cut page from the `next_offset` it returned (a root or shard response also carries `stale` when the generated view no longer matches what `okfy package` recorded), or, with `listing=true`, every concept as it is on disk now with the `sha256` `okfy_show` returns — every capped response
 carries a `truncated` marker so an agent bounds its own context. `okfy_fresh` (v0.24)
 re-checks `{id: sha256}` pairs an agent read earlier in the session — no
 re-read — and reports `unchanged` / `changed` / `now-stale` / `unchanged-stale`

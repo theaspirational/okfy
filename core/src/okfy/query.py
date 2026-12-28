@@ -87,26 +87,30 @@ def _overlaps(c: dict, lo: str | None, hi: str | None) -> bool:
 PAGE_FACT_FIELDS = ("verified_at", "expires")
 
 
-def page_facts(bundle: Bundle, hit: dict, terms: Sequence[Term] = (), excerpt_chars: int = 0) -> dict:
+def page_facts(bundle: Bundle, hit: dict, terms: Sequence[Term] = (), excerpt_tokens: int = 0) -> dict:
     """Adds to a hit what a reader weighs before opening the page: `bytes`, the
     size of the concept file, and `verified_at` / `expires` when its
     frontmatter sets them (as RFC3339 UTC where they parse as a date or time,
     else as written). Read from the page, not the index: adding them there
     would move the retrieval fingerprint every recorded eval is pinned to.
-    With `excerpt_chars`, also `excerpt`: the page's own text around the first
-    word of `terms`. A page that cannot be read adds nothing."""
+    With `excerpt_tokens`, also `excerpt`: about that much of its description and
+    body around the first word of `terms`; the fields of the frontmatter are not
+    shown, and a page whose frontmatter does not parse is shown as it is. A page
+    that cannot be read adds nothing."""
     raw = bundle.page(hit["id"])
     if raw is None:
         return hit
     hit["bytes"] = len(raw)
     text = page_text(raw)
-    if excerpt_chars > 0:
-        hit["excerpt"] = excerpt(text, (w for t in terms for w in t.exact),
-                                 (w for t in terms for w in t.near), excerpt_chars)
     try:
-        meta, _ = frontmatter.parse(text)
+        meta, body = frontmatter.parse(text)
     except frontmatter.FrontmatterError:
-        return hit
+        meta, body = {}, text
+    if excerpt_tokens > 0:
+        said = meta.get("description")
+        shown = f"{said.strip()}\n\n{body.strip()}".strip() if isinstance(said, str) else body
+        hit["excerpt"] = excerpt(shown, (w for t in terms for w in t.exact),
+                                 (w for t in terms for w in t.near), excerpt_tokens)
     for f in PAGE_FACT_FIELDS:
         v = meta.get(f)
         if v is None or v == "":
@@ -203,14 +207,14 @@ def query(bundle: Bundle, text: str, type_: str | None = None, tag: str | None =
           exclude_type: str | list[str] | tuple[str, ...] | None = None,
           period_from: str | None = None, period_to: str | None = None,
           sort: str = "relevance", prefix: str | None = None, commit: str | None = None,
-          whole_words: bool = False, excerpt_chars: int = 0,
+          whole_words: bool = False, excerpt_tokens: int = 0,
           exclude_prefix: str | None = None) -> dict:
     """`prefix`: only the concepts of that folder of IDs, which are then the whole
     corpus for the ranking; `exclude_prefix`: none of that one. `commit`: search that commit of the bundle's repository
     and not its files. `whole_words`: a query word with separators (rc.4, TASK-123,
     follow-up) is one word, never its pieces, except that one of letters only also
-    counts its parts, for less. `excerpt_chars`: each hit gets an `excerpt` of
-    at most that many characters of its page. The answer repeats `prefix` and
+    counts its parts, for less. `excerpt_tokens`: each hit gets an `excerpt` of
+    about that many tokens of its page, in whole words. The answer repeats `prefix` and
     `commit`, so a caller can tell an OKFy that did not know them."""
     if sort not in SORTS:           # refuse before any work is done
         raise ValueError(f"{E_PERIOD}: sort {sort!r} is not one of {', '.join(SORTS)}")
@@ -227,7 +231,7 @@ def query(bundle: Bundle, text: str, type_: str | None = None, tag: str | None =
     hits = search_pool(pool, eff["pins"], eff["expanded_query"], n, raw=text, whole_words=whole_words)
     by_id = {c["id"]: c for c in pool}
     for h in hits:
-        page_facts(bundle, h, matched(h["matched_terms"], _words_of(by_id[h["id"]])), excerpt_chars)
+        page_facts(bundle, h, matched(h["matched_terms"], _words_of(by_id[h["id"]])), excerpt_tokens)
     return {"results": sort_hits(hits, sort),
             "expanded_query": eff["expanded_query"], "notes": eff["notes"],
             **({"prefix": folder} if prefix is not None else {}),

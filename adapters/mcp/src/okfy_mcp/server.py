@@ -145,7 +145,7 @@ def build_server(path: Path, journal: Path | None = None,
                    period_from: str | None = None, period_to: str | None = None,
                    sort: str = "relevance", prefix: str | None = None,
                    commit: str | None = None, whole_words: bool = False,
-                   excerpt_chars: int = 0, exclude_prefix: str | None = None) -> dict:
+                   excerpt_tokens: int = 0, exclude_prefix: str | None = None) -> dict:
         """Search this OKFy bundle/workspace. Returns ranked snippets
         (id, type, title, description, score) plus expanded_query + notes.
         On a workspace, results are federated: grouped by role
@@ -231,8 +231,9 @@ def build_server(path: Path, journal: Path | None = None,
         repeats prefix and commit as they were applied. whole_words=true reads
         a query word with separators (rc.4, TASK-123, follow-up) as one word
         that a page must hold whole; one of letters only also matches by its
-        parts, for less. excerpt_chars=N gives each hit `excerpt`: at most N
-        characters of its page around the match, outside max_tokens."""
+        parts, for less. excerpt_tokens=N gives each hit `excerpt`: about
+        N tokens of its description and body around the match, in whole words,
+        with … where the text goes on, outside max_tokens."""
         out = handlers.safe_call(handlers.h_query, target, text, type_=type,
                                  tag=tag, n=n, expand=expand,
                                  include_stale=include_stale,
@@ -241,7 +242,7 @@ def build_server(path: Path, journal: Path | None = None,
                                  exclude_type=exclude_type,
                                  period_from=period_from, period_to=period_to,
                                  sort=sort, prefix=prefix, commit=commit,
-                                 whole_words=whole_words, excerpt_chars=excerpt_chars,
+                                 whole_words=whole_words, excerpt_tokens=excerpt_tokens,
                                  exclude_prefix=exclude_prefix)
         if jrnl is not None and "error" not in out:
             top_ids = handlers.surfaced_ids(out)

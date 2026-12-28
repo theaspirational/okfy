@@ -15,7 +15,7 @@ before. Passages count the same forms.
 `okfy_query` takes five optional arguments: `prefix` (one folder of concept IDs, ranked on its own), `exclude_prefix`
 (one folder left out), `commit` (the
 pages of one commit read from git, each checked against its name, instead of the files), `whole_words` (`rc.4`,
-`TASK-123` or a date is one word; a part of a path finds the path, and `5.5` finds `gpt-5.5`) and `excerpt_chars` (an `excerpt` of the page around the match). The answer repeats
+`TASK-123` or a date is one word; a part of a path finds the path, and `5.5` finds `gpt-5.5`) and `excerpt_tokens` (an `excerpt` of the page's description and body around the match, in whole words, with `…` where it was cut). The answer repeats
 `prefix` and `commit`. New refusals: `E_QUERY_PREFIX`, `E_QUERY_COMMIT`, `E_QUERY_SCOPE_WORKSPACE`. See
 [the adapter's README](adapters/mcp/README.md#scope-and-words-of-a-search).
 

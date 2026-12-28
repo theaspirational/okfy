@@ -12,9 +12,14 @@ import stat
 import subprocess
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 
 from okfy import frontmatter, memory, proposals as p
+from okfy.actor import check_actor, utc_now
+from okfy.bundle import listing_paths
 from okfy.gitenv import run_git
+from okfy.ids import new_id
+from okfy.validate import LINK_RE, PathPolicy, checked_direct_policy, is_external, resolve_link
 
 
 def refuse(message):
@@ -325,3 +330,182 @@ class Operation:
                 pass
             self.result = self.uncertain()
             return self.result
+
+
+def _links(bundle, body, old_id, new_id, source, destination, action):
+    """Rewrite only OKF's own inline link destinations; keep labels and URI text."""
+    old_path = bundle.root / f"{old_id}.md"
+    relocated = old_id != new_id
+
+    def replace(match):
+        target = match[1]
+        if is_external(target):
+            return match[0]
+        cid = resolve_link(bundle, old_path, target)
+        fragment = target.partition("#")[2]
+        if action != "move" and fragment and (
+                cid in (source, destination) or (target.startswith("#") and old_id in
+                                                  (source, destination))):
+            refuse(f"anchored link in {old_id}; split/merge cannot guarantee its heading")
+        if not cid:
+            if relocated and not target.startswith(("#", "/")):
+                refuse(f"unsupported relative link in {old_id}: {target}")
+            if relocated and target.endswith(".md") and not target.startswith("#"):
+                refuse(f"unresolved concept link in {old_id}: {target}")
+            return match[0]
+        retires = action != "split" and cid == source
+        if not retires and (not relocated or target.startswith("/")):
+            return match[0]
+        # OKF root-relative link, independent of destination depth.
+        to = "/" + quote(destination if retires else cid, safe="/") + ".md"
+        return match[0][:match.start(1) - match.start()] + to + (
+            "#" + fragment if fragment else "") + ")"
+    return LINK_RE.sub(replace, body)
+
+
+def _check_retirement(bundle, docs, source):
+    # These are live OKFy references, but NOT inline Markdown links. Don't
+    # rewrite a decision, evaluation or a proposal on the author's behalf.
+    for cid, (_, meta, _) in docs.items():
+        if source in (meta.get("supersedes"), meta.get("superseded_by")):
+            refuse(f"{cid} has a supersession reference to {source}")
+        ev = meta.get("evidence")
+        if isinstance(ev, dict) and ev.get("ref") == f"concept:{source}":
+            refuse(f"{cid} cites concept:{source}")
+    for row in docs.get("meta/lexicon", (None, {}, ""))[1].get("rows") or []:
+        refs = row.get("maps_to") if isinstance(row, dict) else None
+        if source in (refs if isinstance(refs, list) else [refs]):
+            refuse(f"lexicon maps to {source}")
+    purpose = bundle.purpose()
+    if any(isinstance(q, str) and source in q for q in purpose.get("test_queries") or []) or any(
+            isinstance(q, dict) and q.get("concept") == source
+            for q in purpose.get("adversarial_queries") or []):
+        refuse(f"purpose suite references {source}")
+    directory = bundle.root / "proposals"
+    if directory.is_symlink():
+        refuse("cannot check linked proposal directory")
+    if directory.exists():
+        for path in directory.iterdir():
+            if path.is_dir():
+                refuse("cannot check a non-flat proposal queue")
+            if path.suffix == ".md":
+                env = bundle.load(regular_path(bundle, path)).meta["proposal"]
+                if source in (env.get("target"), env.get("new_id")):
+                    refuse(f"{source} is named by open proposal {path.name}")
+
+
+def reorganize(bundle, *, action, source, destination, bases, actor, operation_id,
+               extract=None, archetype=None):
+    actor = check_actor(actor)
+    with p.review_lock(bundle, direct=True):
+        policy = checked_direct_policy(bundle)
+        if not isinstance(policy, PathPolicy):
+            refuse("operator must configure direct.prefixes")
+        if action not in ("move", "split", "merge", "delete") or source == destination:
+            refuse("choose move, split, merge or delete between distinct ordinary ids")
+        if destination is None and action != "delete":
+            refuse("only delete may leave out the destination")
+        if (extract is not None) != (action == "split"):
+            refuse("only split takes (and requires) an exact extract")
+        for cid in {source, destination, *bases} - {None}:
+            ordinary_path(bundle, policy, cid)
+        op = Operation(bundle, policy, operation_id, dict(action=action, source=source,
+                       destination=destination, bases=bases, extract=extract, actor=actor))
+        if op.result:
+            return op.result if "error" in op.result else {**op.result, "replayed": True}
+
+        # Enumerate active concepts including protected pages and meta, fail closed on a
+        # partial scan. No generated index, proposal or foreign workspace rewrite.
+        unreadable = []
+        docs = {}
+        for path in listing_paths(bundle, unreadable):
+            cid = bundle.concept_id(path)
+            try:
+                raw = path.read_bytes()
+                docs[cid] = (raw, *frontmatter.parse(p._text(raw)))
+            except (ValueError, OSError):
+                unreadable.append(cid)
+        if unreadable:
+            refuse(f"incomplete active concept scan: {sorted(unreadable)}")
+        if source not in docs or (destination is not None and
+                                  (destination in docs) != (action in ("merge", "delete"))):
+            refuse("source must exist; destination must exist only for merge or delete")
+        raw, sm, sb = docs[source]
+        if not sb.strip():
+            refuse("source must have content")
+        if action != "split":
+            _check_retirement(bundle, docs, source)
+        basic = {"type", "title", "description", "generated", "okf_id", "evidence", "sources"}
+        if action in ("split", "merge") and set(sm) - basic:
+            refuse("split/merge cannot redistribute source metadata without loss")
+        planned = {}
+
+        def put(cid, meta, body):
+            if not body.strip():
+                refuse("empty result")
+            path = ordinary_path(bundle, policy, cid)
+            validate_fields(meta)
+            if cid not in docs:
+                p.check_new_type(bundle, meta)
+            p.validate_direct_document(bundle, cid, path, meta, body, "", None, archetype)
+            data = frontmatter.serialize(meta, body).encode()
+            planned[cid] = (docs[cid][0] if cid in docs else None, data)
+
+        def links(body, old, new):
+            return _links(bundle, body, old, new, source, destination, action)
+
+        if action == "delete":
+            # The page goes; nothing of it is carried anywhere. Links to it point at the page that
+            # replaces it (destination, already written), or, with none named, refuse the delete.
+            planned[source] = (raw, None)
+            if destination is None:
+                for cid, (_, _, body) in docs.items():
+                    if cid != source and any(
+                            not is_external(m[1]) and resolve_link(bundle, bundle.root / f"{cid}.md", m[1]) == source
+                            for m in LINK_RE.finditer(body)):
+                        refuse(f"{cid} links to {source}; remove the link first or name the page "
+                               "that replaces it as destination")
+        elif action == "split":
+            if not extract.strip() or sb.count(extract) != 1:
+                refuse("extract must be a nonempty unique passage from the source")
+            left, right = sb.split(extract)
+            if (left.strip() and not left.endswith("\n\n")) or (
+                    right.strip() and not right.startswith("\n\n")) or not (left + right).strip():
+                refuse("split on blank-line boundaries and leave content in the source")
+            dm = minimal_metadata(destination, extract)
+            dm.update({k: sm[k] for k in ("type", "sources", "evidence") if k in sm})
+            dm.update(okf_id=new_id(), generated={"by": actor, "at": utc_now()})
+            put(source, sm, links(left + f"[{destination}](/{destination}.md)" + right,
+                                  source, source))
+            put(destination, dm, links(extract, source, destination))
+        else:
+            relocated = links(sb, source, destination)
+            planned[source] = (raw, None)
+            if action == "merge":
+                _, dm, db = docs[destination]
+                if dm["type"] != sm["type"] or set(dm) - basic:
+                    refuse("merge requires the same type and simple destination metadata")
+                for key in ("sources", "evidence"):
+                    if sm.get(key) != dm.get(key):
+                        refuse(f"merge would conflate different {key}; reconcile explicitly")
+                put(destination, dm, links(db, destination, destination).rstrip("\n")
+                    + "\n\n" + relocated)
+            else:
+                put(destination, sm, relocated)
+                if relocated == sb:
+                    planned[destination] = (None, raw)  # true rename, including CRLF
+
+        for cid, (_, meta, body) in docs.items():
+            if cid in planned:
+                continue
+            rewritten = links(body, cid, cid)
+            if rewritten != body:
+                ordinary_path(bundle, policy, cid)  # never suggest adding a protected page to bases
+                if cid not in bases:
+                    refuse(f"backlink {cid} also needs its shown base, or remove the link first")
+                put(cid, meta, rewritten)
+        if set(bases) != set(planned):
+            refuse("bases must name exactly source, destination (not for delete) and rewritten backlinks")
+        for cid, (before, after) in planned.items():
+            p._refuse_base_moved(cid, bases[cid], digest(before))
+        return {**op.apply(action, actor, planned), "replayed": False}

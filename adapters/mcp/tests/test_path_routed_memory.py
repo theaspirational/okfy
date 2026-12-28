@@ -66,6 +66,11 @@ def ident():
     return str(uuid.uuid4())
 
 
+def request(action, source, destination, bases, **extra):
+    return dict(actor=ACTOR, action=action, source=source, destination=destination,
+                bases=bases, operation_id=ident(), **extra)
+
+
 def test_write_receipt_replay_noop_and_provenance(root):
     s = build_server(root)
     cid = "core/agent-chosen/nested"
@@ -94,6 +99,40 @@ def test_write_receipt_replay_noop_and_provenance(root):
     assert diff["changed_by"] == "other/1" and "+New." in diff["diff"]
 
 
+def test_split_move_merge_links_bases_and_history(root):
+    s = build_server(root)
+    a, b, child, moved = "notes/a", "notes/b", "core/deep/child", "notes/chosen"
+    split = request("split", a, child, {a: sha(root, a), child: "absent"},
+                    extract="Two [other](b.md).")
+    v = tool(s, "okfy_reorganize", **split)
+    assert v["effect"] == "committed"
+    bundle = Bundle(root)
+    assert bundle.get(child).body == "Two [other](/notes/b.md)."
+    assert "/core/deep/child.md" in bundle.get(a).body
+    uid = bundle.get(child).meta["okf_id"]
+    move = request("move", child, moved, {child: sha(root, child), moved: "absent",
+                                         a: sha(root, a)})
+    old = git(root, "rev-parse", "HEAD")
+    for args in ({**move, "bases": {**move["bases"], a: "0"*64}},
+                 {**move, "bases": {child: sha(root, child), moved: "absent"}},
+                 {**move, "destination": b}):
+        assert "error" in tool(s, "okfy_reorganize", **args)
+        assert git(root, "rev-parse", "HEAD") == old and not git(root, "status", "--porcelain")
+    m = tool(s, "okfy_reorganize", **move)
+    assert m["effect"] == "committed" and m["versions"][child] == "absent"
+    assert bundle.get(moved).meta["okf_id"] == uid
+    assert "/notes/chosen.md" in bundle.get(a).body and not bundle.get(child)
+    merge = request("merge", moved, b, {moved: sha(root, moved), b: sha(root, b), a: sha(root, a)})
+    z = tool(s, "okfy_reorganize", **merge)
+    assert z["effect"] == "committed" and not bundle.get(moved)
+    assert "/notes/b.md" in bundle.get(a).body and "Two [other]" in bundle.get(b).body
+    assert git(root, "show", f"{z['commit']}^:{moved}.md")
+    assert tool(s, "okfy_reorganize", **move) == {**m, "replayed": True}
+    links = tool(s, "okfy_links", concept_id=a)
+    assert b in links["out"]
+    assert tool(s, "okfy_history", concept_id=moved)["events"][0]["action"] == "delete"
+
+
 def test_dna_reachability(root):
     s = build_server(root)
     dna = sha(root, "dna")
@@ -108,6 +147,11 @@ def test_dna_reachability(root):
         assert "error" in tool(s, "okfy_write", **{**args, "concept_id": cid})
     assert tool(s, "okfy_propose", target_id="dna", action="delete", note="Fixture.",
                 actor=ACTOR, supersedes="proposals/../dna")["error"]
+    for action in ("split", "move", "merge"):
+        for src, dst in (("dna", "notes/c"), ("notes/b", "dna")):
+            assert "error" in tool(s, "okfy_reorganize", **request(
+                action, src, dst, {src: dna, dst: "absent"},
+                extract="Operator" if action == "split" else None))
     assert sha(root, "dna") == dna and git(root, "diff", "HEAD", "--", "dna.md") == b""
     # Pending DNA proposal need not be reviewed to write ordinary memory.
     assert tool(s, "okfy_write", concept_id="notes/new", expect_sha256="absent",
@@ -200,11 +244,135 @@ def test_absent_dna_is_not_bootstrapped(root):
     assert out["channel"] == "proposal" and not (root / "dna.md").exists()
 
 
+def test_protected_backlink_and_aliases(root):
+    s = build_server(root)
+    seed(root, "dna", "Read [A](/notes/a.md).")
+    git(root, "commit", "-qam", "operator backlink")
+    a, b, d = "notes/a", "notes/b", "notes/d"
+    move = request("move", a, d, {a: sha(root, a), d: "absent", b: sha(root, b)})
+    assert "dna" in tool(s, "okfy_reorganize", **move)["message"]
+    (root / "notes/alias.md").symlink_to(root / "dna.md")
+    os.link(root / "dna.md", root / "notes/hard.md")
+    old = sha(root, "dna")
+    for cid in ("notes/hard", "notes/alias"):
+        assert tool(s, "okfy_write", concept_id=cid, actor=ACTOR, expect_sha256=old,
+                    content="Replaced.")["error"]
+    assert sha(root, "dna") == old
+
+
+def test_rollback_and_uncertain_commit(root, monkeypatch):
+    s = build_server(root)
+    a, b = "notes/a", "core/new-dir/b"
+    args = request("split", a, b, {a: sha(root, a), b: "absent"}, extract="One.")
+    old = git(root, "rev-parse", "HEAD")
+    real = proposals._commit
+
+    def fail(*args, **kwargs):
+        raise OSError("synthetic commit failure")
+
+    monkeypatch.setattr(proposals, "_commit", fail)
+    refused = tool(s, "okfy_reorganize", **args)
+    assert refused["effect"] == "refused" and git(root, "rev-parse", "HEAD") == old
+    assert git(root, "status", "--porcelain") == b"" and not (root / "core").exists()
+
+    def lost(*args, **kwargs):
+        real(*args, **kwargs)
+        raise OSError("synthetic lost commit confirmation")
+
+    monkeypatch.setattr(proposals, "_commit", lost)
+    uncertain = tool(s, "okfy_reorganize", **args)
+    assert uncertain["effect"] == "uncertain" and "persisted" not in uncertain
+    done = tool(s, "okfy_reorganize", **args)
+    assert done["effect"] == "committed" and done["replayed"]
+    assert git(root, "status", "--porcelain") == b""
+
+
+def test_dirty_and_uncommitted_state_is_not_a_receipt(root):
+    a, dest = "notes/a", "core/b"
+    s = build_server(root)
+    seed(root, a, "Uncommitted.\n\nOther.")
+    args = request("split", a, dest, {a: sha(root, a), dest: "absent"}, extract="Other.")
+    assert "committed bytes" in tool(s, "okfy_reorganize", **args)["message"]
+    git(root, "restore", "notes/a.md")
+    args.update(extract="One.", bases={a: sha(root, a), dest: "absent"})
+    memory.record(Bundle(root), "accept", actor=ACTOR, target=a, proposal=None,
+                  action="update", content_sha256=sha(root, a), receipt={"id": args["operation_id"]})
+    result = tool(s, "okfy_reorganize", **args)
+    assert result["effect"] == "uncertain" and "unsettled ledger" in result["message"]
+    assert not (root / "core").exists()
+
+    # A maintenance commit might carry the interrupted row without its
+    # operand transitions or trailer. It isn't proof, nor a free ID.
+    git(root, "add", memory.MEMORY_FILE)
+    git(root, "commit", "-qm", "unrelated maintenance")
+    assert tool(s, "okfy_reorganize", **args)["effect"] == "uncertain"
+    assert not (root / "core").exists()
+
+
 def test_path_routing_does_not_enable_governing_types():
     purpose = {"direct": {"prefixes": ["field/"]}, "write_policy": "proposals",
                "preedit": {"governing_types": ["Memory"]}}
     assert direct_policy(purpose)[1] and preedit_policy(purpose)[1]
     assert direct_policy({"write_policy": "proposals", "direct": {"profile": "typo"}})[1]
+
+
+def test_ambiguous_partial_rollback_is_not_success(root, monkeypatch):
+    s = build_server(root)
+    a, dest = "notes/a", "core/child"
+    start = sha(root, a)
+    args = request("split", a, dest, {a: start, dest: "absent"}, extract="One.")
+    atomic = proposals._atomic_write
+
+    def fail_restore(path, data):
+        if path == root / f"{a}.md" and evolution.digest(data) == start:
+            raise OSError("synthetic failed restore")
+        atomic(path, data)
+
+    def fail_record(*args, **kwargs):
+        raise OSError("synthetic ledger unavailable")
+
+    monkeypatch.setattr(proposals, "_atomic_write", fail_restore)
+    monkeypatch.setattr(memory, "record", fail_record)
+    prior_head = git(root, "rev-parse", "HEAD")
+    outcome = tool(s, "okfy_reorganize", **args)
+    assert outcome["effect"] == "uncertain" and "persisted" not in outcome
+    assert prior_head == git(root, "rev-parse", "HEAD") and sha(root, a) != start
+    assert "error" in tool(s, "okfy_reorganize", **args)  # no invented receipt
+
+
+def test_commit_without_complete_receipt_never_reconciles(root, monkeypatch):
+    s = build_server(root)
+    a, d = "notes/a", "notes/new"
+    real_record = memory.record
+
+    def missing_row(*args, **kwargs):
+        if kwargs["target"] != d:
+            return real_record(*args, **kwargs)
+
+    monkeypatch.setattr(memory, "record", missing_row)
+    args = request("split", a, d, {a: sha(root, a), d: "absent"}, extract="One.")
+    for _ in range(2):
+        out = tool(s, "okfy_reorganize", **args)
+        assert out["effect"] == "uncertain" and "persisted" not in out
+        assert (root / f"{d}.md").is_file()  # correct bytes, actor and commit marker are insufficient
+
+
+def test_stale_merge_destination_staged_dna_and_unreadable_link_graph(root):
+    s = build_server(root)
+    a, b = "notes/a", "notes/b"
+    args = request("merge", a, b, {a: sha(root, a), b: sha(root, b)})
+    stale = tool(s, "okfy_reorganize", **{**args, "bases": {**args["bases"], b: "0"*64}})
+    assert stale["error"] == "E_WRITE_BASE_MOVED" and stale["effect"] == "refused"
+    alias = root / "link"
+    alias.symlink_to(root / "notes", target_is_directory=True)
+    assert "incomplete" in tool(s, "okfy_reorganize", **args)["message"]
+    alias.unlink()
+    old_head = git(root, "rev-parse", "HEAD")
+    seed(root, "dna", "Operator change, staged but not committed.")
+    git(root, "add", "dna.md")
+    staged = git(root, "diff", "--cached")
+    assert "index not clean" in tool(s, "okfy_reorganize", **args)["message"]
+    assert git(root, "rev-parse", "HEAD") == old_head and git(root, "diff", "--cached") == staged
 
 
 def test_proposal_partial_and_dangling_lock_cannot_provision_dna(root, monkeypatch):
@@ -225,6 +393,40 @@ def test_proposal_partial_and_dangling_lock_cannot_provision_dna(root, monkeypat
     out = tool(s, "okfy_write", concept_id="dna", expect_sha256="absent",
                actor=ACTOR, content=seed_text())
     assert out["effect"] == "refused" and not (root / "dna.md").exists()
+
+
+def test_structural_uses_existing_write_scope_and_actor(root, monkeypatch):
+    from types import SimpleNamespace
+
+    from okfy_mcp import http
+    s = build_server(root, shared=True)
+    a, d = "notes/a", "notes/other"
+    args = request("split", a, d, {a: sha(root, a), d: "absent"}, extract="One.")
+    token = SimpleNamespace(claims={}, subject="human:test", scopes=[http.READ_SCOPE])
+    monkeypatch.setattr(http, "get_access_token", lambda: token)
+    assert tool(s, "okfy_reorganize", **args)["error"] == "E_MCP_FORBIDDEN"
+    token.scopes.append(http.WRITE_SCOPE)
+    assert tool(s, "okfy_reorganize", **args)["effect"] == "committed"
+    assert tool(s, "okfy_history", concept_id=d)["events"][0]["actor"] == "human:test"
+
+
+def test_retirement_refuses_open_target_anchor_or_unequal_provenance(root):
+    s = build_server(root)
+    a, b = "notes/a", "notes/b"
+
+    def merge():
+        return tool(s, "okfy_reorganize", **request("merge", a, b, {a: sha(root, a), b: sha(root, b)}))
+
+    write = dict(concept_id=b, actor=ACTOR, evidence={"kind": "test-run", "ref": "synthetic:1"})
+    assert tool(s, "okfy_write", **write, expect_sha256=sha(root, b),
+                content="See [item](a.md#one).")["effect"] == "committed"
+    assert "different evidence" in merge()["message"]
+    assert tool(s, "okfy_write", **{**write, "concept_id": a}, expect_sha256=sha(root, a),
+                content="One.\n\nTwo.")["effect"] == "committed"
+    assert "anchored" in merge()["message"]
+    assert tool(s, "okfy_propose", target_id=a, action="update", content=seed_text(),
+                note="Pending", actor=ACTOR)["persisted"]
+    assert "open proposal" in merge()["message"]
 
 
 def test_same_base_concurrent_calls_cannot_both_land(root):
@@ -248,6 +450,7 @@ def test_legacy_absent_lane_and_arbitrary_types(root):
     del meta["direct"]
     purpose.write_text(frontmatter.serialize(meta, body))
     s = build_server(root)
+    assert "okfy_reorganize" not in [t.name for t in asyncio.run(s.list_tools())]
     args = dict(concept_id="dna", expect_sha256=sha(root, "dna"), actor=ACTOR, content=seed_text())
     assert tool(s, "okfy_write", **args)["channel"] == "proposal"
     meta["direct"] = {"types": ["Memory", "Field Record"]}
@@ -301,6 +504,37 @@ def test_proposal_operand_cannot_disguise_dna_even_on_later_review(root):
     assert sha(root, "dna") == old
 
 
+def test_stage_failure_rolls_back_index_and_all_paths(root):
+    s = build_server(root)
+    (root / ".gitignore").write_text(".okfy-cache/\ncore/ignored/\n")
+    git(root, "commit", "-qam", "ignore one destination")
+    a, d = "notes/a", "core/ignored/child"
+    args = request("split", a, d, {a: sha(root, a), d: "absent"}, extract="One.")
+    old_head = git(root, "rev-parse", "HEAD")
+    assert tool(s, "okfy_reorganize", **args)["error"] == "E_MEMORY_ROLLBACK"
+    assert git(root, "rev-parse", "HEAD") == old_head and not git(root, "status", "--porcelain")
+    assert not (root / "core").exists()
+
+
+def test_move_preserves_native_link_meaning_and_live_inventory(root):
+    s = build_server(root)
+    a, b, d = "notes/a", "notes/b", "core/depth/a"
+    seed(root, a, "## One\nSee [neighbor](b.md) and [self](a.md#one) and [site](https://example.invalid).")
+    seed(root, b, "Here is [one](a.md#one).")
+    git(root, "commit", "-qam", "native links")
+    args = request("move", a, d, {a: sha(root, a), b: sha(root, b), d: "absent"})
+    assert tool(s, "okfy_reorganize", **args)["effect"] == "committed"
+    bundle = Bundle(root)
+    assert bundle.get(d).body == (
+        "## One\nSee [neighbor](/notes/b.md) and [self](/core/depth/a.md#one) "
+        "and [site](https://example.invalid).")
+    assert bundle.get(b).body == "Here is [one](/core/depth/a.md#one)."
+    listed = tool(s, "okfy_overview", listing=True)
+    ids = {c["id"]: c["sha256"] for c in listed["concepts"]}
+    assert ids[d] == sha(root, d) and a not in ids and not listed["unreadable"]
+    assert not (root / "index.md").exists()
+
+
 def test_packaged_memory_instructions_do_not_impose_an_archetype_layout(root):
     from okfy.commands.common import _archetype_for
     from okfy.package import _write_memory_protocol, render_agents_md
@@ -319,13 +553,14 @@ def set_direct(root, rules):
 
 
 def test_named_paths_are_bundle_local_and_checked_at_each_door(root):
-    src = "lab/field/start"
+    src, dst = "lab/field/start", "lab/field/dna"
     charter = "handbook/charter"
     set_direct(root, {"prefixes": ["lab/field/"], "proposal_only": [charter, "bylaws"]})
     seed(root, charter, "See [start](/lab/field/start.md).")
     git(root, "add", "-A")
     git(root, "commit", "-qm", "select local path rules")
     s = build_server(root)
+    assert "okfy_reorganize" in [t.name for t in asyncio.run(s.list_tools())]
 
     def write(cid, base, content):
         return tool(s, "okfy_write", concept_id=cid, expect_sha256=base, content=content, actor=ACTOR)
@@ -337,10 +572,15 @@ def test_named_paths_are_bundle_local_and_checked_at_each_door(root):
         assert tool(s, "okfy_propose", target_id=cid, action="update" if exists else "create", note="Edit",
                     actor=ACTOR, content=seed_text())["effect"] == "refused"
 
-    assert write(src, "absent", "Basis.")["effect"] == "committed"
+    base = write(src, "absent", "Basis.")["sha256"]
+    move = request("move", src, dst, {src: base, dst: "absent"})
     before = git(root, "rev-parse", "HEAD")
+    for bases in (move["bases"], {**move["bases"], charter: sha(root, charter)}):
+        out = tool(s, "okfy_reorganize", **{**move, "bases": bases})
+        assert out["effect"] == "refused" and charter in out["message"]
+    assert git(root, "rev-parse", "HEAD") == before and not git(root, "status", "--porcelain")
 
-    for target, action, successor in ((charter, "delete", None), (charter, "supersede", "lab/field/next"),
+    for target, action, successor in ((charter, "delete", None), (charter, "supersede", dst),
                                       (src, "supersede", "bylaws")):
         out = tool(s, "okfy_propose", target_id=target, actor=ACTOR, action=action,
                    note="Forbidden", content=seed_text(), new_id=successor)
@@ -353,6 +593,8 @@ def test_named_paths_are_bundle_local_and_checked_at_each_door(root):
     assert git(root, "rev-parse", "HEAD") == before
     assert proposals.accept(Bundle(root), prop["proposal"]) == charter
     assert Bundle(root).get(charter).body == "Candidate."
+    assert tool(s, "okfy_reorganize", **move)["effect"] == "committed"
+    assert sha(root, dst) == base
 
 
 @pytest.mark.parametrize("rules", [
@@ -383,21 +625,27 @@ def test_invalid_policy_cannot_fall_back_to_less_restricted_proposals(root):
     old = sha(root, "dna")
     set_direct(root, {"prefixes": ["lab/"], "proposal_only": ["lab/entry"], "types": ["Memory"]})
     restart = build_server(root)
+    assert "okfy_reorganize" not in [t.name for t in asyncio.run(restart.list_tools())]
     for server in (s, restart):
         assert tool(server, "okfy_propose", **{**args, "action": "delete"})["error"] == "E_DIRECT_POLICY"
         assert tool(server, "okfy_write", concept_id="dna", expect_sha256=old,
                     actor=ACTOR, content=seed_text())["error"] == "E_DIRECT_POLICY"
+    assert tool(s, "okfy_reorganize", **request("move", "notes/a", "lab/a",
+                {"notes/a": sha(root, "notes/a"), "lab/a": "absent"}))["error"] == "E_DIRECT_POLICY"
     with pytest.raises(ValueError, match="E_DIRECT_POLICY"):
         proposals.accept(b, prop)
     assert sha(root, "dna") == old and b.get(prop)
 
 
-@pytest.mark.parametrize("cut", ["commit", "record"])
-def test_crash_before_commit_is_uncertain_on_exact_retry(root, cut):
+@pytest.mark.parametrize("tool_name,cut", [("okfy_write", "commit"), ("okfy_write", "record"),
+                                         ("okfy_reorganize", "commit")])
+def test_crash_before_commit_is_uncertain_on_exact_retry(root, tool_name, cut):
     # Exit a separate process without unwinding either the write or its lock.
     # "record" dies after the first file change but BEFORE a ledger row exists.
-    args = dict(actor=ACTOR, concept_id="notes/a", expect_sha256=sha(root, "notes/a"),
-                content="Interrupted.", operation_id=ident())
+    cid, dst = "notes/a", "core/moved"
+    args = (dict(actor=ACTOR, concept_id=cid, expect_sha256=sha(root, cid), content="Interrupted.",
+                 operation_id=ident()) if tool_name == "okfy_write" else
+            request("move", cid, dst, {cid: sha(root, cid), dst: "absent", "notes/b": sha(root, "notes/b")}))
     checkpoint = "proposals._commit" if cut == "commit" else "memory.record"
     child = f"""
 import asyncio, os
@@ -405,7 +653,7 @@ from okfy import memory, proposals
 from okfy_mcp.server import build_server
 from pathlib import Path
 {checkpoint} = lambda *a, **kw: os._exit(9)
-asyncio.run(build_server(Path({str(root)!r})).call_tool("okfy_write", {args!r}))
+asyncio.run(build_server(Path({str(root)!r})).call_tool({tool_name!r}, {args!r}))
 """
     head = git(root, "rev-parse", "HEAD")
     assert subprocess.run([sys.executable, "-c", child]).returncode == 9
@@ -413,7 +661,7 @@ asyncio.run(build_server(Path({str(root)!r})).call_tool("okfy_write", {args!r}))
 
     def state():
         # Includes untracked new operands and ledger, not just git diff.
-        paths = [root / p for p in ("notes/a.md", "log.md", memory.MEMORY_FILE)]
+        paths = [root / p for p in ("notes/a.md", "notes/b.md", "core/moved.md", "log.md", memory.MEMORY_FILE)]
         return ([p.read_bytes() if p.exists() else None for p in paths],
                 git(root, "diff", "--cached"), git(root, "rev-parse", "HEAD"))
 
@@ -423,7 +671,7 @@ asyncio.run(build_server(Path({str(root)!r})).call_tool("okfy_write", {args!r}))
         assert args["operation_id"].encode() in crashed[0][-1]
     else:
         assert crashed[0][-1] is None
-    out = tool(build_server(root), "okfy_write", **args)
+    out = tool(build_server(root), tool_name, **args)
     assert (out["error"], out["effect"], out["operation_id"]) == (
         "E_MEMORY_UNCERTAIN", "uncertain", args["operation_id"])
     assert not {"commit", "changed_by", "current_sha256", "persisted"} & out.keys()
@@ -575,6 +823,8 @@ def test_broken_policy_stops_direct_calls_before_opening_lock(root):
     set_direct(root, {"types": []})
     args = dict(actor=ACTOR, concept_id="notes/a", expect_sha256=sha(root, "notes/a"), content=seed_text())
     assert tool(s, "okfy_write", **args)["error"] == "E_DIRECT_TYPE"
+    move = request("move", "notes/a", "notes/c", {"notes/a": args["expect_sha256"], "notes/c": "absent"})
+    assert tool(s, "okfy_reorganize", **move)["error"] == "E_DIRECT_TYPE"
     assert not (root / ".okfy-cache/review.lock").exists()
 
 
@@ -596,3 +846,50 @@ def test_policy_change_during_proposal_reply(root, monkeypatch):
     assert out.get("effect") == "filed", out
     assert out["persisted"] and out["channel"] == "proposal" and out["warnings"]
     assert out["proposal"] == filed and out["path"] == f"{filed}.md"
+
+
+def test_delete_retires_a_page_and_points_its_backlinks_at_the_replacement(root):
+    s = build_server(root)
+    a, b, fresh = "notes/a", "notes/b", "notes/fresh"
+    assert tool(s, "okfy_write", concept_id=fresh, expect_sha256="absent", content="The current answer.",
+                actor=ACTOR, operation_id=ident())["effect"] == "committed"
+    old = git(root, "rev-parse", "HEAD")
+    # b links to a: without a replacement the delete is refused and nothing changes.
+    plain = request("delete", a, None, {a: sha(root, a)})
+    refused = tool(s, "okfy_reorganize", **plain)
+    assert "links to notes/a" in refused["message"]
+    # A destination that does not exist, or a destination in bases, is refused too.
+    for args in ({**plain, "destination": "notes/missing", "bases": {a: sha(root, a), b: sha(root, b)}},
+                 {**plain, "destination": fresh, "bases": {a: sha(root, a), b: sha(root, b),
+                                                           fresh: sha(root, fresh)}},
+                 {**plain, "destination": fresh}):
+        assert "error" in tool(s, "okfy_reorganize", **args)
+    assert git(root, "rev-parse", "HEAD") == old and not git(root, "status", "--porcelain")
+    # With the replacement named, b's link moves to it and a is gone; fresh is not touched.
+    before = (root / f"{fresh}.md").read_bytes()
+    gone = request("delete", a, fresh, {a: sha(root, a), b: sha(root, b)})
+    d = tool(s, "okfy_reorganize", **gone)
+    assert d["effect"] == "committed" and d["versions"][a] == "absent"
+    bundle = Bundle(root)
+    assert not bundle.get(a) and "/notes/fresh.md" in bundle.get(b).body
+    assert (root / f"{fresh}.md").read_bytes() == before
+    assert tool(s, "okfy_history", concept_id=a)["events"][-1]["action"] == "delete"
+    assert tool(s, "okfy_reorganize", **gone) == {**d, "replayed": True}
+
+
+def test_delete_without_backlinks_needs_no_replacement_and_keeps_the_retirement_checks(root):
+    s = build_server(root)
+    a, b = "notes/a", "notes/b"
+    # Once notes/a no longer links to it, notes/b can go with no destination, whatever its evidence says.
+    write = dict(concept_id=b, actor=ACTOR, evidence={"kind": "test-run", "ref": "synthetic:1"})
+    assert tool(s, "okfy_write", **write, expect_sha256=sha(root, b), content="Stale fact.")["effect"] == "committed"
+    assert tool(s, "okfy_write", concept_id=a, actor=ACTOR, expect_sha256=sha(root, a),
+                content="One.")["effect"] == "committed"
+    d = tool(s, "okfy_reorganize", **request("delete", b, None, {b: sha(root, b)}))
+    assert d["effect"] == "committed" and not Bundle(root).get(b), d
+    # An open proposal on a page keeps it, as for move and merge.
+    assert tool(s, "okfy_propose", target_id=a, action="update", content=seed_text(),
+                note="Pending", actor=ACTOR)["persisted"]
+    assert "open proposal" in tool(s, "okfy_reorganize", **request("delete", a, None, {a: sha(root, a)}))["message"]
+    # Only delete may leave out the destination.
+    assert "only delete" in tool(s, "okfy_reorganize", **request("move", a, None, {a: sha(root, a)}))["message"]

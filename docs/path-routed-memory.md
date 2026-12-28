@@ -1,6 +1,7 @@
 # Path-routed memory in a standalone OKFy bundle
 
-An operator can opt into direct writes **by concept path** instead of by type. Configure the frontmatter of `meta/purpose.md`,
+An operator can opt into direct writes and structural operations **by concept
+path** instead of by type. Configure the frontmatter of `meta/purpose.md`,
 commit it and any initial concepts, and start the normal MCP server on the
 bundle. No auth/transport changes are needed. Example (names are arbitrary):
 
@@ -13,9 +14,9 @@ direct:
 
 | Rule | Agent tools |
 |---|---|
-| Under a listed directory, at any depth | Direct create/edit, or file a proposal. |
-| An exact `proposal_only` ID | Propose a create/update, or flag. No direct write, delete or supersession. An operator may accept a proposed edit. |
-| Any other concept, including metadata and generated navigation | Not a target for writes or proposals under this policy. |
+| Under a listed directory, at any depth | Direct create/edit, move/split/merge/delete, or file a proposal. |
+| An exact `proposal_only` ID | Propose a create/update, or flag. No direct write, delete, supersession or structural replacement, including as a rewritten backlink. An operator may accept a proposed edit. |
+| Any other concept, including metadata and generated navigation | Not a target for writes, proposals or structural edits under this policy. |
 
 `prefixes` must be a nonempty list of relative directory paths ending in
 `/`. A prefix does not match the concept with the same name as the directory.
@@ -31,7 +32,7 @@ the writers re-read the policy under the review lock.
 
 Without a path policy nothing opts in: a bundle with no direct lane keeps
 the normal proposal fallback, and `direct: {types: [...]}` keeps the existing
-type-based write behavior.
+type-based write behavior. Neither exposes `okfy_reorganize`.
 
 **If the policy is broken:** An invalid direct lane never authorizes a direct
 write, and `okfy_write` does not fall back to filing on a policy error.
@@ -53,7 +54,8 @@ IDs are extensionless lower-kebab path segments. Choose the hierarchy;
 there are no required thematic folders. Reserved names (including
 `index.md` and `log.md`), links, multiply linked files and nested repo paths
 are not mutation targets. Existing bundle/workspace read tools and their
-paging, freshness and attribution contracts are unchanged.
+paging, freshness and attribution contracts are unchanged. A workspace
+doesn't expose the structural tool.
 
 ## Calls
 
@@ -92,6 +94,47 @@ For example:
   write scope and actor resolution are identical to `okfy_propose`.
   A declared actor string is not authentication.
 
+**Reorganize** with
+`okfy_reorganize(action, source, bases, operation_id, destination?, actor?, extract?)`.
+For example, after showing the page above, call (substitute its actual digest):
+
+```json
+{"actor":"agent:test","action":"split","source":"observations/field/reading","destination":"findings/sample-two","bases":{"observations/field/reading":"S","findings/sample-two":"absent"},"extract":"The second sample was finer.","operation_id":"ef892d69-ee2d-4568-9b6a-36c906d48352"}
+```
+
+| Action | Destination | What changes |
+|---|---|---|
+| `move` | Must be absent | Relocate one page (preserve metadata and stable ID); rebase native links. No content replacement parameter. |
+| `split` | Must be absent | Move one exact, unique, nonempty body passage bounded by blank lines/page ends. Keep other content at source, replacing the passage with an inline link. Mint a new ID; inherit type and declared sources/evidence. Only split takes `extract`. |
+| `merge` | Must exist | Append source body to destination with a paragraph break, keep destination identity, retire source. Move/merge retire a path, not its Git history. |
+| `delete` | Optional; must exist | Retire source and carry nothing of it anywhere. With a destination, the page that replaces it, incoming links are rewritten to it; it isn't changed itself, so it isn't in `bases`. Without one, a page that still links to source refuses the delete. |
+
+For every action, `bases` must be **exactly** source, destination (except for
+`delete`), and any other ordinary page whose body will change. Get backlinks from
+`okfy_links(source)`, and hashes from `okfy_show`. No extra operand
+authorizes extra edits. Source/destination must be distinct. Multi-page
+staleness and destination collisions refuse the entire operation. Split/merge
+require simple page metadata (type/title/description, identity, generation,
+sources/evidence); merge requires equal type and provenance fields. This
+avoids silently reattributing or dropping owner fields. Use ordinary edits
+for semantic synthesis; this is not a general batch replace API.
+
+**Link boundary:** the live graph is OKF's existing inline body links
+(`[label](relative.md)` / `[label](/root.md#fragment)`); it isn't a full
+Markdown parser. Scan the active concepts, including metadata and proposal-only pages;
+an incomplete scan refuses. Relocated recognized relative concept links
+become root-relative; incoming links to a retired source are redirected.
+Preserve URI links and move fragments. Refuse edits to a protected linker,
+unresolvable relative targets in relocated text, and split/merge involving
+recognized fragment links to the affected pages rather than guessing which
+heading survives. Retirement also refuses native supersession, typed
+evidence, lexicon, purpose-suite and open proposal target/successor references
+to the old ID. No workspace-wide rewriting, wiki/HTML/reference-style link
+repair, free-text citation editing, pending proposal body edits or index
+regeneration. Dangling links already unrelated to this operation are not
+validated. Packaged navigation remains a snapshot; use
+`okfy_overview(listing=true)` for the live inventory.
+
 **Proposal-only concepts:** `okfy_write` on a listed exact ID uses the existing base-checked
 proposal fallback (full OKF Markdown or, for update, body patch). Omit
 `operation_id`. Or call `okfy_propose(target_id="handbook/charter", action="update",
@@ -103,15 +146,15 @@ instead of filing; use `okfy propose` for review.
 
 ## Results and reconciliation
 
-* **Committed:** the common fields are
+* **Committed:** structural success is
   `{effect:"committed", persisted:true, channel:"direct", operation_id, commit, bases, versions, replayed}`.
   Both maps use actual file hashes, or `"absent"`. A direct `okfy_write`
   adds `{id, path:"<id>.md", proposal:null, action:"create"|"update", sha256, origin:"agent-direct"}`.
   Each changed ID has its own native `accept` event with `origin:agent-direct`,
-  actor, create/update action and `receipt:{id,request,operation,sha256}`.
+  actor, create/update/delete action and `receipt:{id,request,operation,sha256}`.
   `request` is a SHA-256 of the canonical request including effective actor,
   not the session trace. The original commit contains all those rows, the log
-  and the concept transition. History is by
+  and the concept transitions; removed bytes are in its parent. History is by
   path; `okfy_diff` still requires a live path with a known committed base.
 * **Filed, not active or committed by this call:** path-routed proposal success
   has `{effect:"filed", channel:"proposal", proposal, path, persisted:true}`
@@ -129,11 +172,13 @@ instead of filing; use `okfy propose` for review.
   includes `operation_id`: the before-images and clean index were restored at
   unchanged HEAD. The review-lock/cache file can exist even after refusal.
 * **Uncertain:** `{effect:"uncertain", error:"E_MEMORY_UNCERTAIN", message,
-  way_out, operation_id?}`, no success claim. No transport reply
+  way_out, operation_id?}`, no success claim. Structural errors returned by
+  the persistence step can also carry `replayed:false`. No transport reply
   or SDK failure is **not** evidence that nothing landed.
 
 Choose a fresh lowercase hyphenated UUID **before** a direct mutation; it's
-generated if omitted, and then a lost reply cannot be reconciled. Keep the request. After a lost reply, resending the identical request
+required for structural operations and generated if omitted for a single
+write. Keep the request. After a lost reply, resending the identical request
 under the same identity/ID can return `replayed:true` and the **original**
 commit/versions even after intervening writes. This is a mutating retry, not
 a read-only status query: with no receipt it can still apply if every base
@@ -146,7 +191,7 @@ commit, every operand's parent/result blob and the complete changed path set.
 
 **Limits:** one trusted, standalone, normally configured Git repo with an
 intact first-parent history. Touched concept bytes (including absence) must
-match HEAD; the index must be clean. Direct writes, proposal
+match HEAD; the index must be clean. Direct writes, reorganize, proposal
 filing (including checked fallback and batch) and the owner's commands
 cooperate on one advisory lock per bundle. An editor or a plain `git commit`
 does **not** take that lock: do not overlap them with these writes. Readers

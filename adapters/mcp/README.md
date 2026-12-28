@@ -14,7 +14,8 @@ fall back: for a type the owner did not open it exits 2, `E_DIRECT_LANE`, or
 
 **Opt-in alternative:** [Path-routed agent memory](../../docs/path-routed-memory.md)
 replaces type routing with owner-configured directory prefixes and exact
-proposal-only concept IDs. It adds committed operation receipts. The default tool and result descriptions below describe
+proposal-only concept IDs. It adds committed operation receipts and one tool,
+`okfy_reorganize`. The default tool and result descriptions below describe
 bundles **without** a path policy.
 
 This is a **separate package**. The MCP SDK lives here, never in core: the OKFy

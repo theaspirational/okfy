@@ -960,4 +960,27 @@ assert "error" in out, out
 PY
 echo "SMOKE NEG path lane: PASS"
 
+step "okfy_reorganize: a page moves with its links, or goes with its replacement named"
+python - "$PL" <<'PY' || fail "okfy_reorganize broke a link, or deleted a page something still links to"
+import json, subprocess, sys, asyncio, uuid
+from pathlib import Path
+from okfy_mcp.server import build_server
+root = Path(sys.argv[1])
+s = build_server(root)
+def call(name, **args):
+    return json.loads(asyncio.run(s.call_tool(name, {"actor": "codex/1.0", "operation_id": str(uuid.uuid4()), **args}))[0].text)
+def sha(cid):
+    return json.loads(asyncio.run(s.call_tool("okfy_show", {"concept_id": cid}))[0].text)["sha256"]
+sizes, sizes2, trip = "notes/field/sizes", "notes/sizes", "notes/trip"
+assert call("okfy_write", concept_id=trip, expect_sha256="absent",
+            content=f"See [sizes](/{sizes}.md).")["effect"] == "committed"
+moved = call("okfy_reorganize", action="move", source=sizes, destination=sizes2,
+             bases={sizes: sha(sizes), sizes2: "absent", trip: sha(trip)})
+assert moved["effect"] == "committed", moved
+assert f"(/{sizes2}.md)" in (root / f"{trip}.md").read_text() and not (root / f"{sizes}.md").exists()
+gone = call("okfy_reorganize", action="delete", source=sizes2, bases={sizes2: sha(sizes2)})
+assert gone["effect"] == "refused" and "links to" in gone["message"], gone
+PY
+echo "SMOKE NEG reorganize: PASS"
+
 printf '\nSMOKE OK\n'

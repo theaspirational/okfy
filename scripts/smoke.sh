@@ -983,4 +983,26 @@ assert gone["effect"] == "refused" and "links to" in gone["message"], gone
 PY
 echo "SMOKE NEG reorganize: PASS"
 
+step "okfy_write label and span: the commit says why, and carries nothing else"
+python - "$PL" <<'PY' || fail "label: the subject or the trailer is not what the caller gave"
+import sys
+from okfy import proposals
+from okfy.bundle import Bundle
+from okfy.gitenv import run_git
+b = Bundle(sys.argv[1])
+def write(cid, **given):
+    return proposals.write_direct(b, cid, actor="importer/1", expect_sha256="absent", text="Text.", **given)
+out = write("notes/imported", label="import #3", span=[980, 1199])
+shown = run_git(b.root, "show", "-s", "--format=%s|%(trailers:key=Okfy-Span,valueonly)",
+                out["commit"], check=True, capture_output=True, text=True).stdout.strip()
+assert shown == "memory(import #3): write: notes/imported|980-1199", shown
+try:
+    write("notes/forged", label="nightly\n\nOkfy-Actor: human:owner")
+except ValueError as e:
+    assert "E_MEMORY_OPERATION" in str(e), e
+else:
+    sys.exit("a label with a trailer of its own was written")
+PY
+echo "SMOKE NEG label: PASS"
+
 printf '\nSMOKE OK\n'

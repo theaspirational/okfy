@@ -65,7 +65,7 @@ from `okfy_show`, not a hash of rendered body text. A tool may not have shown
 the entire page: don't submit truncated text as a replacement.
 
 **Create or edit** with the existing
-`okfy_write(concept_id, expect_sha256, actor?, content? | patch?, note?, evidence?, operation_id?)`.
+`okfy_write(concept_id, expect_sha256, actor?, content? | patch?, note?, evidence?, operation_id?, label?, span?)`.
 For example:
 
 ```json
@@ -143,6 +143,17 @@ paths are checked at filing and consumption; `supersedes` replaces a
 *proposal*, never an active page. An agent can propose an initial page while it is
 absent; filing does not create the active concept. CLI `okfy write` refuses
 instead of filing; use `okfy propose` for review.
+
+**Why a write was made (`label` and `span`, optional).** A caller that writes for more than one reason
+can say which: a nightly job, an import, a clean-up. `label` is one line of up to 40 characters,
+lower-case words and digits joined by a hyphen, a space or ` #`, such as `nightly` or `import #3`.
+The commit subject then starts `memory(import #3): ` instead of `memory: `, so `git log --oneline`
+shows where a change came from. `span:[first,last]`, two whole numbers in order, is the part of the
+caller's own source the write was made from; it is the trailer `Okfy-Span: 980-1199`. OKFy gives
+neither a meaning. Any other value is refused unchanged (`E_MEMORY_OPERATION`). Both are part of the
+request an `operation_id` is bound to, like `actor` and `note`; a request without them is the
+request it always was. The label is unrelated to the ledger field `origin` (`agent-direct`), names
+no one (the commit's author stays the `actor`), and `okfy_reorganize` does not take it.
 
 ## Results and reconciliation
 

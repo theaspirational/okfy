@@ -965,7 +965,8 @@ def _schema(bundle):
 def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
             content: str | None = None, patch: list[dict] | None = None,
             note: str = "", evidence: dict | None = None,
-            session: Session | None = None, operation_id: str | None = None) -> dict:
+            session: Session | None = None, operation_id: str | None = None,
+            label: str | None = None, span: list[int] | None = None) -> dict:
     """Write a concept against the sha256 the agent read. The bundle's
     write policy decides where it goes, not the agent. With type routing, a type in the direct
     lane lands at once (`channel: "direct"`, with the new file's `sha256`);
@@ -998,7 +999,7 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
         out = proposals.write_direct(
             t.bundle, concept_id, actor=actor, expect_sha256=expect_sha256,
             text=content or None, patch=patch, note=note, observed=observed,
-            evidence=evidence, operation_id=operation_id,
+            evidence=evidence, operation_id=operation_id, label=label, span=span,
             archetype=functools.partial(_schema, t.bundle))
     except ValueError as e:
         env = _refusal_envelope(e)

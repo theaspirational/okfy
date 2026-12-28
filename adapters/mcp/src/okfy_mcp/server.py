@@ -468,7 +468,8 @@ def build_server(path: Path, journal: Path | None = None,
     def okfy_write(concept_id: str, expect_sha256: str, actor: str | None = None,
                    content: str | None = None, patch: list[dict] | None = None,
                    note: str = "", evidence: dict | None = None,
-                   operation_id: str | None = None) -> dict:
+                   operation_id: str | None = None, label: str | None = None,
+                   span: list[int] | None = None) -> dict:
         """Write one concept against the bytes you read. expect_sha256 is the
         sha256 okfy_show returned for it, or the literal "absent" to create a
         concept that must not exist yet. Pass content (a full concept .md,
@@ -493,12 +494,17 @@ def build_server(path: Path, journal: Path | None = None,
         in the document. An optional operation_id (UUID) permits identical replay
         of a committed direct write; not supported for proposals or legacy writes.
         effect is committed, no-op, or uncertain on indeterminate persistence.
+        An optional label (up to 40 characters: lower-case words and digits, such as `nightly` or
+        `import #3`) is your word for why a direct write was made; the commit subject carries it. An
+        optional span [first, last] is the part of your source it was made from, kept as a commit
+        trailer. Both are part of the request an operation_id is bound to; not supported for
+        proposals or legacy writes.
         A direct write cannot change the concept's type or its verified / generated / stale
         / supersedes fields — leave them as okfy_show returned them."""
         out = mutation_result(lambda: handlers.h_write(
             target, concept_id=concept_id, actor=actor_for(actor, write=True, verified=oidc is not None),
             expect_sha256=expect_sha256, content=content, patch=patch, note=note,
-            evidence=evidence, session=session, operation_id=operation_id))
+            evidence=evidence, session=session, operation_id=operation_id, label=label, span=span))
         if jrnl is not None and "error" not in out:
             jrnl.write("write", proposed_target=concept_id,
                       channel=out.get("channel"))

@@ -94,6 +94,43 @@ def digest(data):
     return hashlib.sha256(data).hexdigest() if data is not None else p.ABSENT
 
 
+# The caller's own word for why it writes, in the commit subject. Short, lower case and one line, so that
+# a subject stays readable and no caller's text can end it or look like a trailer.
+_LABEL = re.compile(r"(?=.{1,40}\Z)[a-z0-9]+(?:(?:-| #?)[a-z0-9]+)*")
+SPAN_TRAILER = "Okfy-Span"
+
+
+def _whole(value):
+    return type(value) is int and 0 <= value <= 2 ** 53 - 1
+
+
+def check_label(label, span=None):
+    """`{}`, or the checked `label` and `span` of a write, as they join its request: only what was given.
+
+    `label` is not the ledger's `origin` (`agent-direct`, `revert`): that one names the channel a change came
+    by, this one is whatever the caller calls the reason. `span` is the first and last position, in the
+    caller's own source, of what it read before it wrote. OKFy gives neither a meaning."""
+    out = {}
+    if label is not None:
+        if not isinstance(label, str) or not _LABEL.fullmatch(label):
+            refuse("label is one line of up to 40 characters: lower-case words and digits, joined by a hyphen, "
+                   "a space or ` #`, such as `nightly` or `import #3`")
+        out["label"] = label
+    if span is not None:
+        if not isinstance(span, (list, tuple)) or len(span) != 2 or not all(_whole(n) for n in span) \
+                or span[0] > span[1]:
+            refuse("span is [first, last], two whole numbers in order")
+        out["span"] = [span[0], span[1]]
+    return out
+
+
+def commit_message(description, operation_id, labels):
+    """The commit message of a direct write, from the checked `labels` of its request."""
+    subject = f"memory({labels['label']})" if "label" in labels else "memory"
+    span = f"\n{SPAN_TRAILER}: {labels['span'][0]}-{labels['span'][1]}" if "span" in labels else ""
+    return f"{subject}: {description}\n\nOkfy-Operation: {operation_id}{span}"
+
+
 def git(bundle, *args):
     try:
         return run_git(bundle.root, *args, check=True, capture_output=True).stdout
@@ -124,6 +161,15 @@ class ReceiptConflict(ValueError):
     pass
 
 
+def write_request(concept_id, *, base, actor, text=None, patch=None, note="", evidence=None,
+                  label=None, span=None):
+    """The canonical request a direct write's operation_id is bound to (see `Operation`)."""
+    return {"write": concept_id, "base": base, "actor": check_actor(actor), "text": text,
+            "patch": None if patch is None else p._validate_patch(patch), "note": note,
+            "evidence": evidence,
+            **check_label(label, span)}
+
+
 class Operation:
     def __init__(self, bundle, policy, operation_id, request):
         self.policy = policy
@@ -135,6 +181,8 @@ class Operation:
         self.request = digest(json.dumps(request, ensure_ascii=True, sort_keys=True,
                                          separators=(",", ":")).encode())
         self.expected = request["bases"] if "bases" in request else {request["write"]: request["base"]}
+        # Already checked: the commit message is formed from the very record the digest covers.
+        self.labels = {k: request[k] for k in ("label", "span") if k in request}
         marker = bundle.root / ".git"
         if marker.is_symlink() or not marker.is_dir() or (
                 Path(os.fsdecode(git(bundle, "rev-parse", "--show-toplevel").removesuffix(b"\n")))
@@ -299,8 +347,7 @@ class Operation:
                                        "operation": action, "sha256": versions[cid]})
             p.append_log(b, f"direct: {description} by {actor} ({self.id})"
                          + (f" — {' '.join(note.split())}" if note else ""))
-            p._commit(b, paths, f"memory: {description}\n\nOkfy-Operation: {self.id}",
-                      actor=actor, scoped=True)
+            p._commit(b, paths, commit_message(description, self.id, self.labels), actor=actor, scoped=True)
             commit = head(b)
             self.result = self.verify(commit)
             if self.result["versions"] != versions or self.result["bases"] != bases:

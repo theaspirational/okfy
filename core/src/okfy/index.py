@@ -7,13 +7,15 @@ from okfy import frontmatter
 from okfy.bm25 import tokenize
 from okfy.bundle import CACHE_DIR, Bundle, Concept, page_text
 from okfy.validate import LINK_RE, resolve_link
+from okfy.words import compounds
 
 FIELD_WEIGHTS = {"title": 3, "aliases": 3, "tags": 2, "description": 2, "body": 1}
 # @2: entries may carry period_start / period_end (dated concepts). A cache
 # written by @1 code would lack them while still looking fresh, so the bump
 # makes such a cache "foreign-schema" and readers rebuild in memory.
 # @3: `пам'ять` is one token, which a search over the tokens of @2 would miss.
-INDEX_SCHEMA = "okfy-index@3"
+# @4: entries may carry `compounds`, which a search with whole_words over @3 would miss.
+INDEX_SCHEMA = "okfy-index@4"
 PERIOD_FIELDS = ("period_start", "period_end")
 
 
@@ -38,13 +40,17 @@ def period_value(v) -> str | None:
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def concept_tokens(c: Concept) -> list[str]:
+def _weighted(c: Concept, words_of) -> list[str]:
     def joined(v) -> str:
         return " ".join(map(str, v)) if isinstance(v, (list, tuple)) else str(v or "")
     out: list[str] = []
     for name, weight in FIELD_WEIGHTS.items():
-        out.extend(tokenize(c.body if name == "body" else joined(c.meta.get(name))) * weight)
+        out.extend(words_of(c.body if name == "body" else joined(c.meta.get(name))) * weight)
     return out
+
+
+def concept_tokens(c: Concept) -> list[str]:
+    return _weighted(c, tokenize)
 
 
 def concept_links(bundle: Bundle, c: Concept) -> list[str]:
@@ -105,10 +111,14 @@ def _entry(c: Concept, links: list[str]) -> dict:
     if c.meta.get("stale"):        # absent when not stale; readers .get()
         e["stale"] = True          # so pre-v0.5 indexes still load
         e["stale_reason"] = str(c.meta.get("stale_reason") or "")
+    whole = _weighted(c, compounds)
     for f in PERIOD_FIELDS:        # absent unless the concept names a
         v = period_value(c.meta.get(f))  # period, so other entries and
         if v is not None:               # their digests stay unchanged
             e[f] = v
+            whole += [v[:10], v[:7]]    # a day or a month asked for by name
+    if whole:                      # absent when the page has none
+        e["compounds"] = whole
     return e
 
 

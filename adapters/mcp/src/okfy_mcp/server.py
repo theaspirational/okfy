@@ -113,7 +113,7 @@ def build_server(path: Path, journal: Path | None = None,
                    exclude_type: list[str] | None = None,
                    period_from: str | None = None, period_to: str | None = None,
                    sort: str = "relevance", prefix: str | None = None,
-                   commit: str | None = None,
+                   commit: str | None = None, whole_words: bool = False,
                    exclude_prefix: str | None = None) -> dict:
         """Search this OKFy bundle/workspace. Returns ranked snippets
         (id, type, title, description, score) plus expanded_query + notes.
@@ -197,7 +197,10 @@ def build_server(path: Path, journal: Path | None = None,
         if it were the whole bundle; exclude_prefix leaves one out. commit (a full commit ID) searches the pages
         of that commit of the bundle's repository, not the files; a commit or
         page git cannot give whole is refused with E_QUERY_COMMIT. The answer
-        repeats prefix and commit as they were applied."""
+        repeats prefix and commit as they were applied. whole_words=true reads
+        a query word with separators (rc.4, TASK-123, follow-up) as one word
+        that a page must hold whole; one of letters only also matches by its
+        parts, for less."""
         out = handlers.safe_call(handlers.h_query, target, text, type_=type,
                                  tag=tag, n=n, expand=expand,
                                  include_stale=include_stale,
@@ -206,6 +209,7 @@ def build_server(path: Path, journal: Path | None = None,
                                  exclude_type=exclude_type,
                                  period_from=period_from, period_to=period_to,
                                  sort=sort, prefix=prefix, commit=commit,
+                                 whole_words=whole_words,
                                  exclude_prefix=exclude_prefix)
         if jrnl is not None and "error" not in out:
             top_ids = handlers.surfaced_ids(out)

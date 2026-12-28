@@ -1,4 +1,5 @@
-"""okfy_query finds Ukrainian word forms, and searches one folder or one commit."""
+"""okfy_query finds Ukrainian word forms, searches one folder or one commit,
+and reads `rc.4` as one word on request."""
 import hashlib
 import json
 import math
@@ -8,10 +9,10 @@ import subprocess
 import pytest
 
 from okfy import frontmatter, index
-from okfy.bm25 import BM25, NEAR_WEIGHT, tokenize
+from okfy.bm25 import BM25, NEAR_WEIGHT, STOPWORDS, query_terms, tokenize
 from okfy.bundle import Bundle
 from okfy.query import query
-from okfy.words import stem
+from okfy.words import compounds, stem
 from okfy_mcp import handlers
 from okfy_mcp.resolve import Target
 from okfy_mcp.server import build_server
@@ -92,7 +93,7 @@ def test_other_languages_and_identifiers_match_exactly_as_before(root):
     assert tokenize("Don't `quote' rc.4 O’Neil") == ["don", "t", "quote", "rc", "4", "o", "neil"]
     bodies(root, a="release rc.4 TASK-7", b="releases rc.5")
     assert ids(root, "release") == ["a"]
-    assert ids(root, "rc.4") == ["a", "b"]           
+    assert ids(root, "rc.4") == ["a", "b"]             # by its pieces, as ever, without whole_words
 
 
 def test_the_score_of_english_is_plain_bm25():
@@ -102,6 +103,60 @@ def test_the_score_of_english_is_plain_bm25():
         return math.log(1 + 1.5 / 2.5) * f * 2.5 / (f + 1.5 * (0.25 + 0.75 * length / average))
     found = dict(BM25(docs).search(["price"]))
     assert found == {0: pytest.approx(expected(2, 3)), 1: pytest.approx(expected(1, 1))}
+
+
+# ------------------------------------------------------------ whole words
+def test_whole_words_keeps_versions_ids_and_paths_whole(root):
+    bodies(root, exact="v0.32.0-rc.4 TASK-123 notes/team/search.md issue_27", parts="v0 32 0 rc 4 task 123 notes team search issue 27",
+           near="v0.32.0-rc.40 TASK-1234 OTHER-123 TASK-123.4 rc.4.0 notes/team/searching issue_279")
+    for asked in ("rc.4", "RC.4", "v0.32.0-rc.4", "task-123", "notes/team/search", "search.md", "issue_27"):
+        assert ids(root, asked, whole_words=True) == ["exact"], asked
+    assert ids(root, "rc.7", whole_words=True) == []
+    assert ids(root, "rc.7") != []
+
+
+@pytest.mark.parametrize("asked", ["bundle-memory/okfy.ts", "extensions/bundle-memory", "acme/agent-host", "5.5", "0.32.0"])
+def test_a_part_of_a_path_or_a_version_without_its_name_is_found(root, asked):
+    bodies(root, path="extensions/bundle-memory/okfy.ts of https://github.com/acme/agent-host with gpt-5.5 on v0.32.0",
+           near="extensions/x/bundle-memory my-bundle-memory/okfy.tsx acme/agent-hosts gpt-5.50 gpt-4.5.5 v0.32.01 TASK-0.32.0.1",
+           parts="extensions bundle memory okfy ts acme agent host 5 0 32")
+    found = ids(root, asked, whole_words=True)
+    assert found[0] == "path" and (found == ["path"] or not any(c.isdigit() for c in asked))
+
+
+def test_a_long_path_has_no_more_forms_than_eight_times_its_length():
+    assert len(compounds("/".join(str(i) for i in range(5000)))) <= 8 * 5000
+
+
+def test_a_compound_of_letters_also_matches_by_its_parts_for_less(root):
+    bodies(root, whole="follow-up", parts="follow up", one="follow", none="unfollow upper")
+    assert ids(root, "follow-up", whole_words=True) == ["whole", "parts", "one"]
+    bodies(root, whole="веб-сервер", parts="веб-сервера", one="сервером", none="серветка")
+    assert ids(root, "веб-сервер", whole_words=True) == ["whole", "parts", "one"]
+    # A plain word is found inside a compound; a stopword is no part.
+    assert sorted(ids(root, "сервер", whole_words=True)) == ["one", "parts", "whole"]
+    assert "on" in STOPWORDS
+    bodies(root, whole="on-call", parts="call", one="on", none="x")
+    assert ids(root, "on-call", whole_words=True) == ["whole", "parts"]
+
+
+@pytest.mark.parametrize("asked", ["2026-12-15", "2026-12"])
+def test_a_day_or_month_finds_timestamps_and_the_period_of_a_record(root, asked):
+    stamp = "2026-12-15T10:00:00Z"
+    write(root, {"notes/record": page(type_="Meeting", body="Earlier.", period_start=stamp),
+                 "notes/late": page(type_="Meeting", body="Later.", period_end="'2026-12-15T22:30:01.123+02:00'"),
+                 "notes/other": page(type_="Meeting", body="Other.", period_start="2025-12-15T10:00:00Z")})
+    bodies(root, text=f"`{stamp}`", end=f"{stamp}. Next.", no="2026-12-150 task-2026-12-15 2026-12-15T10x 2026-12-32T10:00:00Z "
+           f"{stamp}extra {stamp}.4 2026-12-15T26:00:00Z")
+    assert sorted(ids(root, asked, whole_words=True)) == ["end", "late", "record", "text"]
+
+
+def test_compounds_are_kept_beside_the_tokens():
+    assert compounds("Plain words only.") == []
+    assert compounds("see notes/a-b.md") == ["a-b", "a-b.md", "notes/a-b", "notes/a-b.md"]
+    assert compounds("x" * 300_000 + " а" * 1000) == []         # at once, not by backtracking
+    assert query_terms("rc.4 rc.4 the plan", whole_words=True) == ["rc.4", "plan"]
+    assert query_terms("rc.4 the plan") == ["rc", "4", "plan"]
 
 
 # ------------------------------------------------------------ folder
@@ -195,12 +250,13 @@ async def test_the_tool_offers_the_new_arguments_and_all_are_optional(root):
     server = build_server(root)
     tool = next(t for t in await server.list_tools() if t.name == "okfy_query")
     assert tool.inputSchema["required"] == ["text"]
-    assert {"prefix", "commit"} <= tool.inputSchema["properties"].keys()
-    answer = await server.call_tool("okfy_query", {"text": "пам'яттю", "prefix": "notes/", "commit": v})
+    assert {"prefix", "commit", "whole_words"} <= tool.inputSchema["properties"].keys()
+    answer = await server.call_tool("okfy_query", {"text": "пам'яттю rc.4", "prefix": "notes/", "commit": v,
+                                                    "whole_words": True})
     out = json.loads(answer[0].text)
     assert [h["id"] for h in out["results"]] == ["notes/a"]
     assert (out["prefix"], out["commit"]) == ("notes/", v)
-    assert out["results"][0]["matched"]["terms"] == ["памяттю"]
+    assert out["results"][0]["matched"]["terms"] == ["rc.4", "памяттю"]
 
 
 @pytest.fixture
@@ -217,6 +273,14 @@ def test_a_title_or_description_that_is_no_text_hides_no_page(root):
     hits = {h["id"]: h for h in handlers.h_query(Target(root), "garden", prefix="notes/")["results"]}
     assert set(hits) == {"notes/good", "notes/day", "notes/empty", "notes/shape"}
     assert (hits["notes/day"]["title"], hits["notes/day"]["description"], hits["notes/empty"]["title"]) == ("2026-12-15", "5", "")
+
+
+def test_whole_words_searches_a_query_of_stopwords_alone_and_in_any_other_they_stay_noise(root):
+    bodies(root, office="Ask IT about the printer", garden="It is a garden", other="Nothing")
+    for asked in ("IT", "what is it"):
+        assert sorted(ids(root, asked, whole_words=True)) == ["garden", "office"]
+        assert ids(root, asked) == []
+    assert ids(root, "what is a printer", whole_words=True) == ["office"]
 
 
 def test_a_pipe_among_the_pages_does_not_stop_the_search(root):
@@ -241,16 +305,16 @@ def test_searches_of_two_folders_in_turn_parse_each_page_once(root, monkeypatch)
     assert {e["id"] for e in index._searched.values()} == {"notes/a", "notes/meetings/r"}
 
 
-def test_a_cache_written_before_the_apostrophe_was_one_word_is_not_searched(root):
+def test_a_cache_written_before_compounds_were_indexed_is_not_searched(root):
     """A bundle packaged by the OKFy before this search, and no page changed since."""
-    bodies(root, a="пам'ять")
+    bodies(root, a="v0.32.0-rc.4", b="rc 4")
     built = index.build_index(Bundle(root))
     for e in built["concepts"]:
-        e["tokens"] = [w for t in e["tokens"] for w in (("пам", "ять") if t == "память" else (t,))]
-    old = {**built, "schema": "okfy-index@2", "content_fingerprint": index.content_digest(built["concepts"])}
+        e.pop("compounds", None)
+    old = {**built, "schema": "okfy-index@3", "content_fingerprint": index.content_digest(built["concepts"])}
     (root / "meta/package.json").write_text("{}")
     index.save_index(Bundle(root), old)
-    assert ids(root, "пам'ять") == ["a"]
+    assert ids(root, "rc.4", whole_words=True) == ["a"]
 
 
 def test_a_page_and_the_listing_can_be_read_at_a_commit_too(root):

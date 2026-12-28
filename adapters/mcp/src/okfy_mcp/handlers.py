@@ -261,7 +261,7 @@ def h_query(t: Target, text: str, type_: str | None = None,
             exclude_type: str | list[str] | None = None,
             period_from: str | None = None, period_to: str | None = None,
             sort: str = "relevance", prefix: str | None = None,
-            commit: str | None = None,
+            commit: str | None = None, whole_words: bool = False,
             exclude_prefix: str | None = None) -> dict:
     if t.is_workspace and (prefix is not None or commit is not None or exclude_prefix is not None):
         raise ValueError(f"{E_QUERY_SCOPE_WORKSPACE}: prefix, exclude_prefix and commit name a folder and a "
@@ -287,7 +287,7 @@ def h_query(t: Target, text: str, type_: str | None = None,
                       expand=expand, include_stale=include_stale,
                       exclude_type=exclude_type, period_from=period_from,
                       period_to=period_to, sort=sort, prefix=prefix,
-                      commit=commit,
+                      commit=commit, whole_words=whole_words,
                       exclude_prefix=exclude_prefix)
         hits = out["results"]
         if hits:

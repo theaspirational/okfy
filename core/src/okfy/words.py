@@ -1,10 +1,13 @@
 """What counts as the same word in a search: Ukrainian word forms and
-apostrophes.
+apostrophes (every search), and words written with separators, such as `rc.4`,
+`TASK-123` or `follow-up` (a search with `whole_words`).
 
 Rules only, no dictionary. The word forms are for words spelled wholly in the
 Ukrainian alphabet; any other word matches itself alone.
 """
+import datetime
 import re
+from collections.abc import Container
 from functools import lru_cache
 
 # The marks people type inside пам'ять. Between two Ukrainian letters they are
@@ -59,3 +62,79 @@ def alternates(word: str) -> tuple[str, ...]:
         if word.endswith(ending):
             out.append(base[:-1] + consonant)              # книга / книзі
     return tuple(out)
+
+
+# ------------------------------------------------- words written with separators
+_WORD = re.compile(r"[^\W_]+(?:(?:[./]|[-_]+)[^\W_]+)*")
+# Tried only where a word starts, and never given back a letter: linear in a long run of letters.
+_COMPOUND = re.compile(r"(?<![^\W_])[^\W_]++(?:(?:[./]|[-_]+)[^\W_]+)+")
+_SEPARATOR = re.compile(r"[./_-]")
+_PROSE = re.compile(r"[^\W\d_]+(?:(?:-[^\W\d_]+)+|/[^\W\d_]+)")
+_RELEASE_TAG = re.compile(r"-(rc\.\d+)$")
+# The number of v0.32.0 and of gpt-5.5: a letter or a name of letters, then digits with a dot.
+_NUMBERED = re.compile(r"(?:v|(?:[^\W\d_]+-)+v?)(\d+(?:\.\d+)+)")
+# Of a longer path every component, and runs up to this long: all runs of a path of n would be n * n / 2.
+_RUN = 8
+_DAY = re.compile(r"\d{4}-\d{2}-\d{2}(?:t\d{2})?")
+_TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T[\d:+.Z-]*[\dZ](?=\.?(?:[\s'\"`,;)\]!?|]|$))")
+
+
+def words(text: str) -> list[str]:
+    """The words of a query, separators kept: `rc.4` and `follow-up` are one word each."""
+    return [w.lower() for w in _WORD.findall(without_apostrophes(text or ""))]
+
+
+def is_compound(word: str) -> bool:
+    return _SEPARATOR.search(word) is not None
+
+
+def prose_parts(word: str, folders: Container[str] = ()) -> list[str]:
+    """The words of a compound made of letters only (follow-up, tea/coffee).
+    None for a version, a numbered ID or a concept path, one that starts with one of the bundle's
+    top `folders`: their parts mean something else."""
+    if not _PROSE.fullmatch(word) or word.partition("/")[0] in folders:
+        return []
+    return re.split(r"[-/]", word)
+
+
+def _is_date(stamp: str) -> bool:
+    try:
+        datetime.datetime.fromisoformat(stamp)
+    except ValueError:
+        return False
+    return True
+
+
+def _compound_forms(raw: str, text: str, at: int) -> set[str]:
+    """What the compound `raw`, found at text[at:], may be asked for as: itself,
+    one or several neighbouring components of a path, a file name without `.md`, the
+    release tag of a version (v0.32.0-rc.4), the number of a named or `v` version
+    (gpt-5.5, v0.32.0), and the day and the month of a date or timestamp."""
+    low = raw.lower()
+    forms = {low}
+    parts = low.split("/")
+    runs = ("/".join(parts[i:i + n]) for i in range(len(parts)) for n in range(1, min(_RUN, len(parts) - i) + 1))
+    for name in (low, *runs):
+        forms.add(name)
+        name = name.removesuffix(".md")
+        forms.add(name)
+        tag = _RELEASE_TAG.search(name)
+        if tag:
+            forms.add(tag.group(1))
+        number = _NUMBERED.fullmatch(name)
+        if number:
+            forms.add(number.group(1))
+    if _DAY.fullmatch(low):
+        stamp = low
+        if len(low) > 10:                  # the word ends at the first colon of a timestamp
+            m = _TIMESTAMP.match(text, at)
+            stamp = m.group(0) if m else ""
+        if _is_date(stamp):
+            forms |= {low[:10], low[:7]}
+    return {f for f in forms if is_compound(f)}
+
+
+def compounds(text: str) -> list[str]:
+    """Every compound a page's text can be found by, one entry per occurrence."""
+    text = without_apostrophes(text or "")
+    return [f for m in _COMPOUND.finditer(text) for f in sorted(_compound_forms(m.group(0), text, m.start()))]

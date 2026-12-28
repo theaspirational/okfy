@@ -71,7 +71,8 @@ class Session:
     def observed(self, target_id: str | None) -> dict:
         """The `observed` block `propose()` stores verbatim. `target_id`
         falsy (no real target — e.g. `create`) -> `target_shown: null`."""
-        read_set = [{"id": cid, "sha256": sha} for cid, sha in self._read_set.items()]
+        # list(): a hosted write reads this in a worker thread while the loop may record a show
+        read_set = [{"id": cid, "sha256": sha} for cid, sha in list(self._read_set.items())]
         return {
             "by": adapter_by(),
             "label": OBSERVED_LABEL,

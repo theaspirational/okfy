@@ -1005,4 +1005,42 @@ else:
 PY
 echo "SMOKE NEG label: PASS"
 
+step "a plan of two writes is one commit, or nothing"
+SCRATCH="$WORK/plans"
+mkdir -m 700 "$SCRATCH"
+python - "$PL" "$SCRATCH" <<'PY' || fail "a plan was not published whole, or a refused one left something behind"
+import os, sys, uuid
+from okfy.bundle import Bundle
+from okfy.gitenv import run_git
+from okfy.plan import Plan
+b, scratch = Bundle(sys.argv[1]), sys.argv[2]
+class Host:
+    def __init__(self, stores): self.stores, self.kept = stores, []
+    def ready(self, announcement): return str(uuid.uuid4())
+    def record(self, intent):
+        if not self.stores: raise OSError("disk full")
+        self.kept.append(intent)
+def git(*args): return run_git(b.root, *args, check=True, capture_output=True, text=True).stdout.strip()
+def publish(host, *ids):
+    plan, begun = Plan.begin(b, scratch, str(uuid.uuid4()), actor="importer/1", label="import #4")
+    assert plan is not None, begun
+    steps = [str(uuid.uuid4()) for _ in ids]
+    for cid, step in zip(ids, steps):
+        out = plan.write(None, cid, actor="importer/1", expect_sha256="absent", text=f"Text of {cid}.", operation_id=step)
+        assert out["effect"] == "staged" and not (b.root / f"{cid}.md").exists(), out
+    return plan.publish(steps, host)
+before = git("rev-parse", "HEAD")
+# NEG: a host that cannot store the intent. No ref, page, index entry or clone is left.
+out = publish(Host(False), "notes/one", "notes/two")
+assert out["error"] == "E_PUBLICATION_INTENT" and git("rev-parse", "HEAD") == before, out
+assert not git("status", "--porcelain", "notes") and not os.listdir(scratch)
+host = Host(True)
+out = publish(host, "notes/one", "notes/two")
+assert out["effect"] == "committed" and host.kept[-1]["outcome"] == "published", out
+assert git("rev-parse", "HEAD^") == before and git("log", "-1", "--format=%s").startswith("memory(import #4): ")
+assert (b.root / "notes/one.md").is_file() and (b.root / "notes/two.md").is_file()
+assert not git("status", "--porcelain", "notes", "log.md") and not os.listdir(scratch)
+PY
+echo "SMOKE NEG plan: PASS"
+
 printf '\nSMOKE OK\n'

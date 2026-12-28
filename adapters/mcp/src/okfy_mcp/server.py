@@ -12,7 +12,7 @@ from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
 
-from okfy import evolution
+from okfy import evolution, publication
 from okfy.bundle import Bundle
 from okfy.validate import PathPolicy, direct_policy
 from okfy.passages import DEFAULT_PASSAGE_TOKENS
@@ -41,7 +41,8 @@ INSTRUCTIONS = (
 
 def build_server(path: Path, journal: Path | None = None,
                  journal_text: bool = False, shared: bool = False,
-                 oidc=None, public_url: str | None = None) -> FastMCP:
+                 oidc=None, public_url: str | None = None,
+                 publication_scratch: str | None = None) -> FastMCP:
     """`shared`: this process will serve MANY clients at once (the HTTP
     transport, `serve_http`), not one agent session. The streamable-HTTP
     session manager then runs stateless with plain JSON responses — a phone
@@ -59,8 +60,22 @@ def build_server(path: Path, journal: Path | None = None,
     from one of its issuers with `okfy:read`; the SDK's own middleware answers
     401/403 and publishes the protected-resource metadata under `public_url`,
     so a client can find the issuers. The actor of a write is then what the
-    token says (`http.actor_for`), not the client's claim."""
+    token says (`http.actor_for`), not the client's claim.
+
+    `publication_scratch` (private stdio only, `okfy_mcp.publication_host`):
+    direct changes are steps of a plan, which is published by refs as one commit after the
+    client on this connection confirmed that it stored the intent. Nothing is committed in
+    place, and no tool there files a proposal: `okfy_propose` is not registered, and
+    `okfy_write` refuses. The caller closes `mcp.okfy_plans` when the connection ends."""
     target = Target(path)                       # validates now, fails fast
+    plans = None
+    if publication_scratch is not None:
+        if shared:
+            raise ValueError("publication to a host is for a private stdio connection, not HTTP")
+        from okfy_mcp import publication_host
+        scratch = publication_host.check_scratch(
+            publication_scratch, None if target.is_workspace else target.bundle.root)
+        plans = publication_host.Plans(target.bundle, scratch)
     extra = {}
     if shared:
         # The SDK's DNS-rebinding guard allows only localhost Host headers by
@@ -190,7 +205,24 @@ def build_server(path: Path, journal: Path | None = None,
                       note_fired=bool(out.get("notes")), query=text)
         return out
 
-    @mcp.tool()
+    def view(handler):
+        """`mcp.tool()`; on a private connection, `handler(staged target, **arguments)` when a plan is named."""
+        if plans is None:
+            return mcp.tool()
+
+        def register(tool):
+            def run(plan_id=None, **arguments):
+                if plan_id is None:
+                    return tool(**arguments)
+
+                def call():
+                    with plans.open(plan_id) as plan:
+                        return handler(Target(plan.bundle.root), **arguments)
+                return handlers.safe_call(call)
+            return publication_host.off_loop(mcp, tool, run)
+        return register
+
+    @view(lambda staged, **arguments: handlers.h_show(staged, session=session, **arguments))
     def okfy_show(concept_id: str | None = None,
                   concept_ids: list[str] | None = None, max_chars: int = 20000,
                   max_tokens: int = render.DEFAULT_SHOW_MAX_TOKENS,
@@ -243,7 +275,7 @@ def build_server(path: Path, journal: Path | None = None,
                 jrnl.write("show", shown_id=concept_id)
         return out
 
-    @mcp.tool()
+    @view(handlers.h_links)
     def okfy_links(concept_id: str) -> dict:
         """Outgoing links, backlinks and external (any URI scheme) links for a
         concept (single bundle only)."""
@@ -384,6 +416,12 @@ def build_server(path: Path, journal: Path | None = None,
         return handlers.safe_call(handlers.h_changes, target, since=since,
                                   until=until, actor=actor, limit=limit)
 
+    def mutation_tool(run=None):
+        """`mcp.tool()`, unless this connection only publishes plans."""
+        if plans is None:
+            return mcp.tool()
+        return lambda tool: publication_host.off_loop(mcp, tool, run)
+
     def mutation_result(call):
         try:
             out = handlers.safe_call(call)
@@ -400,7 +438,7 @@ def build_server(path: Path, journal: Path | None = None,
             out.update(effect="filed", channel="proposal")
         return out
 
-    @mcp.tool()
+    @(mcp.tool() if plans is None else lambda tool: tool)
     def okfy_propose(target_id: str, action: str, note: str,
                      actor: str | None = None,
                      content: str | None = None, evidence: dict | None = None,
@@ -464,7 +502,14 @@ def build_server(path: Path, journal: Path | None = None,
             jrnl.write("propose", proposed_target=target_id)
         return out
 
-    @mcp.tool()
+    def staged_write(plan_id=None, **args):
+        def call():
+            with plans.open(plan_id) as plan:
+                return handlers.h_write(Target(plan.bundle.root), session=session, write=plan.write,
+                                        propose=False, **args)
+        return mutation_result(call)
+
+    @mutation_tool(staged_write)
     def okfy_write(concept_id: str, expect_sha256: str, actor: str | None = None,
                    content: str | None = None, patch: list[dict] | None = None,
                    note: str = "", evidence: dict | None = None,
@@ -511,7 +556,13 @@ def build_server(path: Path, journal: Path | None = None,
         return out
 
     if by_path:
-        @mcp.tool()
+        def staged_reorganize(plan_id=None, **args):
+            def call():
+                with plans.open(plan_id) as plan:
+                    return plan.reorganize(archetype=lambda: handlers._schema(plan.bundle), **args)
+            return mutation_result(call)
+
+        @mutation_tool(staged_reorganize)
         def okfy_reorganize(action: str, source: str, bases: dict[str, str],
                             operation_id: str, destination: str | None = None,
                             actor: str | None = None, extract: str | None = None) -> dict:
@@ -531,17 +582,90 @@ def build_server(path: Path, journal: Path | None = None,
             A preflight error changes nothing. On uncertain outcome do not issue a
             new UUID or rebase. Follow the inspection guidance."""
             return mutation_result(lambda: evolution.reorganize(
-                target.bundle, action=action, source=source, destination=destination,
-                bases=bases, actor=actor_for(actor, write=True, verified=oidc is not None),
-                operation_id=operation_id, extract=extract,
-                archetype=lambda: handlers._schema(target.bundle)))
+                target.bundle, action=action, source=source, destination=destination, bases=bases,
+                actor=actor_for(actor, write=True, verified=oidc is not None), operation_id=operation_id,
+                extract=extract, archetype=lambda: handlers._schema(target.bundle)))
 
+    if plans is not None and not target.is_workspace:
+        def okfy_plan_begin(plan_id: str, actor: str, label: str | None = None,
+                            span: list[int] | None = None, watch: list[str] | None = None) -> dict:
+            """For the host, not for a model. Open this connection's one plan: a private clone of the
+            committed bundle, for okfy_write, okfy_reorganize, okfy_show and okfy_links with the same
+            plan_id (a fresh UUID). Writes nothing to the bundle. label and span are those of
+            okfy_write, for the plan's one commit. watch: folders of concept IDs (each ending in /)
+            whose pages every answer shows as the plan has them. Returns {version, effect: "open",
+            plan_id, ref, old, watched: [{path, sha256, content}]}."""
+            return mutation_result(lambda: plans.begin(
+                plan_id, actor, label=label, span=span, watch=watch or ()))
+
+        def okfy_plan_discard(plan_id: str) -> dict:
+            """For the host, not for a model. Drop the open plan. Nothing of it was published."""
+            return mutation_result(lambda: plans.discard(plan_id))
+
+        def okfy_publication_status(intent: dict) -> dict:
+            """For the host, not for a model. What became of the attempt this stored intent
+            describes. Changes nothing. Returns what `okfy.publication.status` returns."""
+            return handlers.safe_call(publication.status, target.bundle, intent)
+
+        def okfy_publication_recover(intent: dict) -> dict:
+            """For the host, not for a model. Settle or fence the attempt this stored
+            intent describes, without applying anything again; safe to repeat. Returns
+            what `okfy.publication.recover` returns; the host stores the `intent` in it."""
+            return handlers.safe_call(publication.recover, target.bundle, intent)
+
+        def okfy_publication_ledger() -> dict:
+            """For the host, not for a model. Whether the memory ledger is HEAD's committed
+            rows plus only complete pending proposal rows: `state`, lengths and sha256, no
+            content. Read-only. Returns what `okfy.publication.ledger_state` returns."""
+            return handlers.safe_call(publication.ledger_state, target.bundle)
+
+        def okfy_publication_salvage(expected: dict) -> dict:
+            """For the host, not for a model. Move the torn last fragment of the memory
+            ledger into log.md, then cut it off. `expected` is the unchanged answer of
+            okfy_publication_ledger that reported it (state torn, kind fragment); anything
+            else is refused and nothing is written. Safe to repeat with the same `expected`.
+            Returns what `okfy.publication.salvage` returns."""
+            return handlers.safe_call(publication.salvage, target.bundle, expected)
+
+        def okfy_publication_reconcile(expected: dict) -> dict:
+            """For the host, not for a model. After an interruption, once no publication is
+            outstanding: complete a memory ledger that is only a shorter first part of
+            HEAD's version, or salvage its torn last fragment, and name what was not
+            recorded and the git lock files that would stop a publication now. `expected` is the unchanged answer of okfy_publication_ledger. Safe
+            to repeat with the same `expected`; restores no proposal, returns no content.
+            Returns what `okfy.publication.reconcile` returns."""
+            return handlers.safe_call(publication.reconcile, target.bundle, expected)
+
+        def okfy_publication_rebase(epoch: str, main: str) -> dict:
+            """For the host, not for a model. Once no publication is outstanding and the branch
+            lacks the last published commit (its history was rewritten): allow publications
+            again. `epoch` and `main` are the object ID of refs/okfy/epoch and HEAD as the
+            host saw them. Changes that one ref. Returns what `okfy.publication.rebase` returns."""
+            return handlers.safe_call(publication.rebase, target.bundle, epoch, main)
+
+        mutation_tool()(okfy_plan_begin)
+        publication_host.publish_tool(mcp, plans, mutation_result)
+        mutation_tool()(okfy_plan_discard)
+        mutation_tool()(okfy_publication_status)
+        mutation_tool()(okfy_publication_recover)
+        mutation_tool()(okfy_publication_ledger)
+        mutation_tool()(okfy_publication_salvage)
+        mutation_tool()(okfy_publication_reconcile)
+        mutation_tool()(okfy_publication_rebase)
+
+    mcp.okfy_plans = plans
     return mcp
 
 
 def serve(path: Path, journal: Path | None = None,
-         journal_text: bool = False) -> None:
-    build_server(path, journal=journal, journal_text=journal_text).run(transport="stdio")
+         journal_text: bool = False, publication_scratch: str | None = None) -> None:
+    mcp = build_server(path, journal=journal, journal_text=journal_text,
+                       publication_scratch=publication_scratch)
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        if mcp.okfy_plans is not None:
+            mcp.okfy_plans.close()
 
 
 def http_app(path: Path, token: str | None = None, journal: Path | None = None,

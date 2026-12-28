@@ -98,6 +98,46 @@ CODES: dict[str, dict] = {
         "summary": "memory persistence, rollback or the committed receipt could not be confirmed",
         "way_out": "stop writes and inspect the worktree, index, ledger and commit history before retry",
     },
+    "E_LEDGER_SALVAGE": {
+        "kind": "error",
+        "summary": "the end of meta/memory.jsonl was not moved into log.md; neither file was changed",
+        "way_out": "read okfy.publication.ledger_state again and salvage only the torn fragment it reports; the owner settles anything else",
+    },
+    "E_LEDGER_RECONCILE": {
+        "kind": "error",
+        "summary": "meta/memory.jsonl was neither completed from HEAD nor cut; no file was changed",
+        "way_out": "recover an outstanding publication first, then read okfy.publication.ledger_state again and reconcile with that answer; the owner settles anything still refused",
+    },
+    "E_PUBLICATION_INTENT": {
+        "kind": "error",
+        "summary": "the host did not store the intent of a published memory plan; no ref was touched",
+        "way_out": "recover the attempt if its intent may be stored; then stage the plan again",
+    },
+    "E_PUBLICATION_READY": {
+        "kind": "error",
+        "summary": "a memory plan was ready to publish, but the host opened no attempt for it; nothing can publish it any more",
+        "way_out": "stage the plan again when the host can store an attempt",
+    },
+    "E_PUBLICATION_LEDGER_UNREADABLE": {
+        "kind": "error",
+        "summary": "a memory plan was not begun or not published: uncommitted rows of meta/memory.jsonl cannot be read, and nothing else was found in the way",
+        "way_out": "recover any outstanding intent, then read okfy.publication.ledger_state: reconcile moves a torn fragment, the owner settles anything else; then stage the plan again",
+    },
+    "E_PUBLICATION_NOT_PUBLISHED": {
+        "kind": "error",
+        "summary": "this publication attempt did not move the branch and, by the epoch ref, no longer can",
+        "way_out": "if receipts is empty, stage the plan again and publish it with a new attempt",
+    },
+    "E_PUBLICATION_PENDING": {
+        "kind": "error",
+        "summary": "the index still holds pages as they were before the last published memory write; committing it would take that write back",
+        "way_out": "if the attempt the message names is still outstanding in its host's record (phase intent or pending), have the host run okfy.publication.recover with that intent; if it was already settled, or the earlier text was staged on purpose, do not recover: commit that page by itself (`git commit -- <page>`) or unstage it",
+    },
+    "E_PUBLICATION_PREPARE": {
+        "kind": "error",
+        "summary": "a step of a memory plan did not finish in its private clone, or the plan's commit could not be made; the live bundle is unchanged",
+        "way_out": "discard the plan, inspect what the message names, then stage it again",
+    },
     "E_DIRECT_POLICY": {
         "kind": "error",
         "summary": "meta/purpose.md is unavailable or declares incompatible write policies or invalid path rules",
@@ -832,12 +872,12 @@ CODES: dict[str, dict] = {
     "E_MEMORY_LINE": {
         "kind": "error",
         "summary": "a meta/memory.jsonl line is not JSON, not an object, missing a required key, names an unknown event, or its `at` is not a usable RFC3339 UTC timestamp",
-        "way_out": "fix or remove the reported line; `okfy propose`'s rejected-content gate and a direct write (`okfy_write`) refuse to run while any line is unreadable — a direct write refuses before it changes anything. `okfy review accept`/`reject`, `dismiss` and `refine` refuse the same way while an uncommitted line is unreadable",
+        "way_out": "fix or remove the reported line; `okfy propose`'s rejected-content gate and a direct write (`okfy_write`) refuse to run while any line is unreadable — a direct write refuses before it changes anything. `okfy review accept`/`reject`, `dismiss` and `refine` refuse the same way while an uncommitted line is unreadable; a torn last fragment can be moved into log.md with okfy.publication.salvage",
     },
     "E_LEDGER_REWRITTEN": {
         "kind": "error",
         "summary": "meta/memory.jsonl or meta/ledger.jsonl's index (staged) or working-tree content is not a byte-prefix of its committed HEAD version — an already-committed row was edited or removed instead of only ever being appended to; proves nothing about a rewrite that was itself already committed, only catches an uncommitted or staged-but-uncommitted one",
-        "way_out": "restore the file from git (the committed HEAD blob), re-stage it, then re-append the corrected decision as a NEW row — the ledger never edits a row in place",
+        "way_out": "for meta/memory.jsonl after an interrupted published write, have its host run okfy.publication.recover and restore nothing by hand; otherwise restore the file from git (the committed HEAD blob), re-stage it, then re-append the corrected decision as a NEW row — the ledger never edits a row in place",
     },
     "W_LEDGER_UNVERIFIABLE": {
         "kind": "warning",

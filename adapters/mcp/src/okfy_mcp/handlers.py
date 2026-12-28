@@ -14,6 +14,7 @@ from okfy.codes import CODES
 from okfy.commands.common import _archetype_for
 from okfy.index import load_index
 from okfy.package import GENERATED_MARKER
+from okfy.validate import PathPolicy, checked_direct_policy
 from okfy_mcp import render
 from okfy_mcp.resolve import Target
 from okfy_mcp.session import Session
@@ -966,7 +967,8 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
             content: str | None = None, patch: list[dict] | None = None,
             note: str = "", evidence: dict | None = None,
             session: Session | None = None, operation_id: str | None = None,
-            label: str | None = None, span: list[int] | None = None) -> dict:
+            label: str | None = None, span: list[int] | None = None, write=None,
+            propose: bool = True) -> dict:
     """Write a concept against the sha256 the agent read. The bundle's
     write policy decides where it goes, not the agent. With type routing, a type in the direct
     lane lands at once (`channel: "direct"`, with the new file's `sha256`);
@@ -981,7 +983,11 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
     In type routing, `evidence` is used only by the proposal fallback (default
     `agent-inference`). The ledger row of a direct write records, from this
     process's own session trace, whether the concept was shown here
-    (`target_shown`) and at this very sha256 (`base_shown`)."""
+    (`target_shown`) and at this very sha256 (`base_shown`).
+
+    `write` and `propose=False`: a step of a plan (`okfy.plan.Plan.write`, with
+    `t` the plan's own bundle). Nothing is ever filed as a proposal then: it would
+    be filed in a clone that is thrown away."""
     if t.is_workspace:
         return {"error": E_WRITE_WORKSPACE,
                 "message": f"{E_WRITE_WORKSPACE}: write targets a single "
@@ -990,13 +996,21 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
                 "way_out": "point the server at the target member bundle's "
                           "own path, not the workspace"}
     create = expect_sha256 == proposals.ABSENT
+    if not propose:
+        policy = checked_direct_policy(t.bundle)
+        if isinstance(policy, PathPolicy) and concept_id in policy.proposal_only:
+            return {"error": proposals.E_DIRECT_LANE,
+                    "message": f"{proposals.E_DIRECT_LANE}: {concept_id} is proposal-only, and "
+                               "this connection only publishes; nothing was written or filed",
+                    "way_out": "leave the concept to its owner, or file a proposal over an "
+                               "ordinary connection"}
     observed = None
     if session is not None:
         observed = session.observed(concept_id)
         observed["base_shown"] = None if create else (
             {"id": concept_id, "sha256": expect_sha256} in observed["read_set"])
     try:
-        out = proposals.write_direct(
+        out = (write or proposals.write_direct)(
             t.bundle, concept_id, actor=actor, expect_sha256=expect_sha256,
             text=content or None, patch=patch, note=note, observed=observed,
             evidence=evidence, operation_id=operation_id, label=label, span=span,
@@ -1009,7 +1023,8 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
             # who moved it and when, from git, so the refused writer can
             # decide without a second call (okfy_diff shows the change)
             env.update(history.last_change(t.bundle, concept_id))
-        if env["error"] not in (proposals.E_DIRECT_LANE, proposals.E_DIRECT_DISABLED):
+        if not propose or env["error"] not in (
+                proposals.E_DIRECT_LANE, proposals.E_DIRECT_DISABLED):
             return env
         out = h_propose(t, target=concept_id,
                         action="create" if create else "update", note=note,

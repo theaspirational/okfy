@@ -12,9 +12,9 @@ import stat
 import subprocess
 import uuid
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, quote_from_bytes, unquote_to_bytes
 
-from okfy import frontmatter, memory, proposals as p
+from okfy import frontmatter, memory, proposals as p, secrets
 from okfy.actor import check_actor, utc_now
 from okfy.bundle import listing_paths
 from okfy.gitenv import run_git
@@ -157,6 +157,95 @@ def _rows(data):
     return rows
 
 
+def only_proposals(rows):
+    return all(r["event"] in ("propose", "superseded") and "receipt" not in r for r in rows)
+
+
+def pending_rows(data):
+    """(rows, None) when the uncommitted ledger bytes `data` are only what filing proposals
+    appends, else (None, reason). The reason names no content."""
+    try:
+        rows = _rows(data)
+    except ValueError:
+        return None, "unsettled ledger: unreadable rows"
+    if not only_proposals(rows):
+        return None, "unsettled ledger: uncommitted mutation"
+    return rows, None
+
+
+# The one `log.md` line that keeps what `publication.salvage` cuts from the ledger. Percent-encoded,
+# so no fragment can end the line, form a heading `append_log` looks for, or be read as Markdown.
+_SALVAGE = re.compile(
+    rb"- (\S+) salvage: torn last row of meta/memory\.jsonl, no line end and not JSON, cut after byte "
+    rb"(\d{1,15}) \(sha256 ([0-9a-f]{64})\); fragment sha256 ([0-9a-f]{64}), percent-encoded: `([^`]+)`")
+_ESCAPE = re.compile(r"\\(u[0-9a-fA-F]{4}|[^u])")
+
+
+def salvage_line(at, kept, fragment):
+    """`kept`: (length, sha256) of the ledger bytes before the fragment."""
+    return (f"- {at} salvage: torn last row of {memory.MEMORY_FILE}, no line end and not JSON, cut after "
+            f"byte {kept[0]} (sha256 {kept[1]}); fragment sha256 {digest(fragment)}, percent-encoded: "
+            f"`{quote_from_bytes(fragment, safe='')}`").encode("ascii")
+
+
+def salvage_record(line):
+    """((length, sha256) of the kept bytes, fragment) when `line` is exactly what `salvage_line`
+    writes, else None."""
+    found = _SALVAGE.fullmatch(line)
+    if not found:
+        return None
+    at, kept, fragment = found[1].decode("utf-8", "replace"), (int(found[2]), found[3].decode()), \
+        unquote_to_bytes(found[5])
+    same = memory._usable_at(at) and salvage_line(at, kept, fragment) == line
+    return (kept, fragment) if same else None
+
+
+def fragment_problem(data):
+    """Why the ledger's last bytes `data` may not be cut into `log.md`; None when they may. The
+    reason names no content."""
+    if not data or b"\n" in data:
+        return "not one row without its line end"
+    text = data.decode("utf-8", "replace")
+    try:
+        json.loads(data.decode("utf-8"))
+        return "the last row is whole JSON"
+    except (ValueError, RecursionError):
+        pass
+    # Something glued to a whole row (NULs after a power loss, a second row) must not take it along.
+    try:
+        json.JSONDecoder().raw_decode(text[max(text.find("{"), 0):])
+        return "the last bytes hold a whole JSON value"
+    except ValueError:
+        pass
+    except RecursionError:
+        return "the last bytes are nested too deeply to judge"
+    # As written, and with JSON's escapes undone: in `\nsk-...` the `n` would hide the key.
+    plain = _ESCAPE.sub(lambda m: chr(int(m[1][1:], 16)) if len(m[1]) > 1
+                        else {"n": "\n", "r": "\r", "t": "\t", "b": "\b", "f": "\f"}.get(m[1], m[1]), text)
+    found = secrets.scan_values([text, plain])
+    return f"the last bytes hold a secret-shaped value (rule {found[0][0]})" if found else None
+
+
+def only_salvaged(committed, live, ledger):
+    """True when `log.md` is its committed bytes and then only records of cuts from this very
+    `ledger`, each once: the one uncommitted log change a memory commit may take along."""
+    committed, ledger = committed or b"", ledger or b""
+    added = live[len(committed):]
+    if not live.startswith(committed):
+        return False
+    if committed and not committed.endswith(b"\n"):
+        if not added.startswith(b"\n"):
+            return False
+        added = added[1:]
+    if not added.endswith(b"\n"):
+        return False
+    records = [salvage_record(line) for line in added[:-1].split(b"\n")]
+    if None in records or len(set(records)) != len(records):
+        return False
+    return all(len(ledger) >= size and digest(ledger[:size]) == sha256 and not fragment_problem(fragment)
+               for (size, sha256), fragment in records)
+
+
 class ReceiptConflict(ValueError):
     pass
 
@@ -170,10 +259,19 @@ def write_request(concept_id, *, base, actor, text=None, patch=None, note="", ev
             **check_label(label, span)}
 
 
+def reorganize_request(*, action, source, bases, actor, destination=None, extract=None):
+    """The canonical request a structural operation_id is bound to."""
+    return dict(action=action, source=source, destination=destination, bases=bases,
+                extract=extract, actor=check_actor(actor))
+
+
 class Operation:
-    def __init__(self, bundle, policy, operation_id, request):
+    def __init__(self, bundle, policy, operation_id, request, *, probe=True):
+        """`probe=False` only binds identity and request, for a read-only caller
+        that verifies a commit it already names; such an operation cannot apply."""
         self.policy = policy
         self.bundle = bundle
+        self.document = request
         self.id = str(uuid.uuid4()) if operation_id is None else operation_id
         if not isinstance(self.id, str) or not re.fullmatch(
                 r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", self.id):
@@ -189,16 +287,18 @@ class Operation:
                 != bundle.root):
             refuse("a standalone committed bundle repository is required")
         self.parent = head(bundle)
-        candidates = git(bundle, "log", "--first-parent", "--format=%H",
-                         f"--grep=^Okfy-Operation: {self.id}$", self.parent).splitlines()
         self.prior = False
         self.result = {}
+        self.unreadable = None      # the pending ledger bytes, when they are why `result` is uncertain
+        if not probe:
+            return
+        candidates = self.receipts(self.parent)
         if candidates:
             self.prior = True
             try:
                 if len(candidates) != 1:
                     refuse("ambiguous receipt history")
-                self.result = self.verify(candidates[0].decode())
+                self.result = self.verify(candidates[0])
             except ReceiptConflict:
                 raise
             except (KeyError, TypeError, ValueError, OSError):
@@ -211,6 +311,11 @@ class Operation:
             if reason:
                 self.result = self.uncertain(reason)
 
+    def receipts(self, rev):
+        """Commits on `rev`'s first-parent history that name this operation; not yet proof."""
+        return git(self.bundle, "log", "--first-parent", "--format=%H",
+                   f"--grep=^Okfy-Operation: {self.id}$", rev).decode("ascii").split()
+
     def _capture_before_images(self):
         """Return an inspection reason, or keep the checked baseline for apply."""
         b = self.bundle
@@ -221,7 +326,9 @@ class Operation:
             if rel != memory.MEMORY_FILE:
                 # A crash may replace or retire a concept before even the
                 # first receipt row. Don't attribute dirty bytes to HEAD.
-                if actual != committed:
+                if actual != committed and not (
+                        rel == "log.md" and actual is not None and only_salvaged(
+                            committed, actual, self.before[b.root / memory.MEMORY_FILE])):
                     return f"{rel} differs from committed bytes"
                 continue
             # Only pending proposal rows may ride alongside a direct receipt.
@@ -234,11 +341,16 @@ class Operation:
                         isinstance(r.get("receipt"), dict) and r["receipt"].get("id") == self.id
                         for r in _rows(baseline)):
                     return "receipt row without a verifiable operation commit"
-                rows = _rows(live[len(baseline):])
             except ValueError:
                 return "unsettled ledger: unreadable rows"
-            if any(r["event"] not in ("propose", "superseded") or "receipt" in r for r in rows):
-                return "unsettled ledger: uncommitted mutation"
+            pending = live[len(baseline):]
+            reason = pending_rows(pending)[1]
+            if reason:
+                try:
+                    _rows(pending)
+                except ValueError:
+                    self.unreadable = pending
+                return reason
         return None
 
     def uncertain(self, reason="could not confirm commit or rollback"):
@@ -410,6 +522,29 @@ def _links(bundle, body, old_id, new_id, source, destination, action):
     return LINK_RE.sub(replace, body)
 
 
+def active_docs(bundle):
+    """{id: (bytes, metadata, body)} of the active concepts including protected pages and meta. Fails
+    closed on a partial scan. No generated index, proposal or foreign workspace."""
+    unreadable = []
+    docs = {}
+    for path in listing_paths(bundle, unreadable):
+        cid = bundle.concept_id(path)
+        try:
+            raw = path.read_bytes()
+            docs[cid] = (raw, *frontmatter.parse(p._text(raw)))
+        except (ValueError, OSError):
+            unreadable.append(cid)
+    if unreadable:
+        refuse(f"incomplete active concept scan: {sorted(unreadable)}")
+    return docs
+
+
+def links_to(bundle, cid, body, source):
+    """Whether the page `cid` with this body has an OKF link to `source`."""
+    return any(not is_external(m[1]) and resolve_link(bundle, bundle.root / f"{cid}.md", m[1]) == source
+               for m in LINK_RE.finditer(body))
+
+
 def _check_retirement(bundle, docs, source):
     # These are live OKFy references, but NOT inline Markdown links. Don't
     # rewrite a decision, evaluation or a proposal on the author's behalf.
@@ -456,24 +591,13 @@ def reorganize(bundle, *, action, source, destination, bases, actor, operation_i
             refuse("only split takes (and requires) an exact extract")
         for cid in {source, destination, *bases} - {None}:
             ordinary_path(bundle, policy, cid)
-        op = Operation(bundle, policy, operation_id, dict(action=action, source=source,
-                       destination=destination, bases=bases, extract=extract, actor=actor))
+        op = Operation(bundle, policy, operation_id, reorganize_request(
+            action=action, source=source, destination=destination, bases=bases,
+            extract=extract, actor=actor))
         if op.result:
             return op.result if "error" in op.result else {**op.result, "replayed": True}
 
-        # Enumerate active concepts including protected pages and meta, fail closed on a
-        # partial scan. No generated index, proposal or foreign workspace rewrite.
-        unreadable = []
-        docs = {}
-        for path in listing_paths(bundle, unreadable):
-            cid = bundle.concept_id(path)
-            try:
-                raw = path.read_bytes()
-                docs[cid] = (raw, *frontmatter.parse(p._text(raw)))
-            except (ValueError, OSError):
-                unreadable.append(cid)
-        if unreadable:
-            refuse(f"incomplete active concept scan: {sorted(unreadable)}")
+        docs = active_docs(bundle)
         if source not in docs or (destination is not None and
                                   (destination in docs) != (action in ("merge", "delete"))):
             refuse("source must exist; destination must exist only for merge or delete")
@@ -507,9 +631,7 @@ def reorganize(bundle, *, action, source, destination, bases, actor, operation_i
             planned[source] = (raw, None)
             if destination is None:
                 for cid, (_, _, body) in docs.items():
-                    if cid != source and any(
-                            not is_external(m[1]) and resolve_link(bundle, bundle.root / f"{cid}.md", m[1]) == source
-                            for m in LINK_RE.finditer(body)):
+                    if cid != source and links_to(bundle, cid, body, source):
                         refuse(f"{cid} links to {source}; remove the link first or name the page "
                                "that replaces it as destination")
         elif action == "split":

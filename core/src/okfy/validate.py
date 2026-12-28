@@ -105,6 +105,16 @@ def _byte_prefix_divergence(committed_n: bytes, candidate_n: bytes) -> int | Non
     return offset
 
 
+def interrupted_publication_first(relpath: str) -> str:
+    """What the E_LEDGER_REWRITTEN repair starts with. A publication that was interrupted leaves
+    the memory ledger looking rewritten; putting this one file back would leave the old pages in
+    the index."""
+    from okfy.memory import MEMORY_FILE
+    return ("if a published write was interrupted, do not restore anything by hand: have its "
+            "host run okfy.publication.recover with the stored intent. Otherwise "
+            if relpath == MEMORY_FILE else "")
+
+
 def ledger_prefix_check(bundle: Bundle, relpath: str) -> LedgerPrefixCheck:
     """The append-only byte-prefix predicate itself (see `LedgerPrefixCheck`
     for the three outcomes, and its v0.26 audit A5 note for what changed:
@@ -1426,7 +1436,8 @@ def _check_one_ledger_append_only(bundle: Bundle, relpath: str, r: Report):
           f"{check.offset} (row {check.row}) — {relpath} is append-only, so "
           "committed content must stay a byte-prefix of both the staged "
           "and the working copy, and an already-committed row was edited "
-          "or removed. Repair: restore the file from git (the committed "
+          f"or removed. Repair: {interrupted_publication_first(relpath)}"
+          "restore the file from git (the committed "
           f"HEAD:{relpath} blob), re-stage it, then re-append the "
           "corrected decision as a NEW row — the ledger never edits a row "
           "in place. This check compares the index and the working tree "

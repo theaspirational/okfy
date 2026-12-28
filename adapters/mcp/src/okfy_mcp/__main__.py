@@ -79,7 +79,13 @@ def main(argv=None) -> int:
         from okfy_mcp.server import serve, serve_http
         journal = a.journal or (Path(os.environ["OKFY_MCP_JOURNAL"])
                                 if os.environ.get("OKFY_MCP_JOURNAL") else None)
+        # Private: set by a host that stores publication intents, never by a flag.
+        # Set but empty still counts, so a mistake cannot mean the unpublished write.
+        scratch = os.environ.get("OKFY_PUBLICATION_SCRATCH")
         try:
+            if a.http and scratch is not None:
+                raise ValueError("OKFY_PUBLICATION_SCRATCH is for a private stdio "
+                                 "connection — unset it to serve --http")
             if a.http:
                 serve_http(a.path, a.host, a.port, a.token_file,
                            journal=journal, journal_text=a.journal_text,
@@ -87,7 +93,8 @@ def main(argv=None) -> int:
                            oidc_write_group=a.oidc_write_group, oidc_prefixes=a.oidc_prefixes,
                            oidc_read_group=a.oidc_read_group, public_url=a.public_url)
             else:
-                serve(a.path, journal=journal, journal_text=a.journal_text)
+                serve(a.path, journal=journal, journal_text=a.journal_text,
+                      publication_scratch=scratch)
         except ValueError as e:        # a coded startup refusal, not a traceback
             print(e, file=sys.stderr)
             return 2

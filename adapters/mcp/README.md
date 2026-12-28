@@ -221,6 +221,82 @@ and `okfy_show` takes namespaced ids. `okfy_links`, `okfy_propose` and `okfy_wri
 single bundle — point the server at that member bundle's path for those
 (`okfy_write` on a workspace is `E_WRITE_WORKSPACE`, with no fallback proposal).
 
+## Private publication host (stdio)
+
+For one program that starts `okfy-mcp serve` itself and can store a small record durably. Do not
+set this for a connection whose tool list goes to a model unfiltered. With
+`OKFY_PUBLICATION_SCRATCH=<existing directory, absolute, outside the bundle, yours, mode 0700>` in the
+server's environment, direct changes are staged as plans, [published by Git refs](../../docs/published-plans.md)
+as one commit each, and never committed in place. An unusable value, or `--http`, refuses to start.
+
+- `okfy_plan_begin(plan_id, actor, label?, span?, watch?)` opens the connection's one plan: a private clone of the
+  committed branch. `plan_id` is a fresh lowercase UUID. `label` and `span` are those of `okfy_write`, for the
+  plan's one commit. `watch` names folders of concept IDs (`["notes/"]`); the answer has `ref`, `old` and `watched`, every
+  page of those folders as `{path, sha256, content}`. If the server was killed, use the same directory next time: `begin`
+  removes a clone that is proved to be a dead one of this bundle.
+- `okfy_write` and `okfy_reorganize` list an optional `plan_id` and need it here; without it every call is
+  refused. `operation_id` is the step's own fresh UUID. The answer is `effect: "staged"` (or `"no-op"`),
+  `persisted: false`, with `step`, `request`, `bases`, `versions` and the staged `watched`. **Staged is not
+  published.** `okfy_show` and `okfy_links` with `plan_id` read the staged pages, without it the live ones.
+- `okfy_plan_publish(plan_id, steps)` publishes the whole plan or nothing. `steps` is every step's
+  `operation_id` in order, no-ops included. The plan is closed afterwards, whatever the answer is.
+  `okfy_plan_discard(plan_id)` drops it. A plan ends with its connection.
+- Nothing on this connection files a proposal, because there would be no intent to recover it by.
+  `okfy_propose` is not listed and cannot be called, and `okfy_write` refuses a proposal-only
+  concept (`E_DIRECT_LANE`) before any effect or record request. The shared descriptions of the
+  other tools still mention proposals; file those over an ordinary connection.
+- The optional [usage journal](#usage-journal-v024-opt-in) does not cover plans: no call with a `plan_id`, and none of
+  the `okfy_plan_*` and `okfy_publication_*` tools, writes a row, with `--journal` or without. Other reads on this
+  connection are journaled as usual. A plan neither needs the journal nor is recovered from it.
+- During `okfy_plan_publish` the server sends two requests of its own on the same connection, so the client has
+  to handle those methods. First `okfy/publication-ready` with
+  `{"ready": {version, plan_id, ref, old, new, request, steps, watched}}`: the
+  writer lock is held, everything was checked and the commit exists, but nothing names it. Open a durable
+  attempt now, not earlier, and answer `{"attempt": "<fresh lowercase UUID>"}`. Without this request nothing
+  of the plan was or can be published.
+- Then `okfy/publication-record` with `{"intent": {...}}`. Store the intent under its `attempt`, then
+  answer `{"stored": true}`. For either request an error, any other result, no answer in 30 seconds or
+  end of input stops the publication before any ref moves (`E_PUBLICATION_READY`, `E_PUBLICATION_INTENT`).
+  A later answer is ignored.
+- `E_PUBLICATION_LEDGER_UNREADABLE` (`effect: "uncertain"`) from `okfy_plan_begin` or `okfy_plan_publish` means that it stopped
+  before those requests, because uncommitted rows of `meta/memory.jsonl` cannot be read and nothing else was found
+  in the way. Call `okfy_publication_ledger` next. Every other unclear state is still `E_MEMORY_UNCERTAIN`;
+  see [the exact rule](../../docs/published-plans.md#unreadable-pending-ledger).
+- A second record request carries the outcome. Refusing it does not undo anything: the tool result
+  says `recorded: false`, and its `intent` is the one to store.
+- Server request ids start at 0 and are independent of the client's ids.
+- `okfy_publication_recover(intent)` returns `okfy.publication.recover(bundle, intent)` as it is,
+  without a record request; `okfy_publication_status(intent)` returns `okfy.publication.status` and changes
+  nothing. Both are listed on this connection only.
+- `okfy_publication_ledger()` says whether the uncommitted end of `meta/memory.jsonl` is only
+  complete pending proposal rows. It takes no arguments, changes nothing, returns lengths and
+  SHA256 without content, and is listed on this connection only. The answer is
+  [`okfy.publication.ledger_state`](../../docs/published-plans.md#checking-the-pending-ledger).
+  Treat an answer without `state` as `unknown`.
+- `okfy_publication_salvage(expected)` moves the torn last fragment such an answer reported (`torn`,
+  kind `fragment`) into `log.md` and cuts it from the ledger. Pass that answer complete and unchanged.
+  Listed on this connection only; no record request. The answer is
+  [`okfy.publication.salvage`](../../docs/published-plans.md#salvaging-a-torn-fragment).
+  After a lost answer, repeat with the same `expected`.
+- `okfy_publication_reconcile(expected)` is for a host that starts again after an interruption. First
+  `okfy_publication_recover` every outstanding intent, then ask `okfy_publication_ledger`, then pass its
+  answer here, complete and unchanged. It completes a ledger that is only cut short from HEAD, or salvages
+  a torn fragment, and names what was not recorded, with the paths of proposal files that are missing from
+  the worktree. It restores none, so a decision about one cannot simply be repeated, and it cannot name a
+  proposal that was never committed. Listed on this connection only; no record request. The answer is
+  [`okfy.publication.reconcile`](../../docs/published-plans.md#reconciling-after-an-interruption).
+- `okfy_publication_rebase(epoch, main)` is for a branch whose history was rewritten below the last publication, or
+  that is an older copy: every plan is refused then, because the epoch names a commit the branch lacks. Once
+  no attempt is outstanding the host names the object ID of `refs/okfy/epoch` and HEAD as it saw them, and the
+  epoch is replaced by one that says nothing is published. No commit, branch, file or index entry changes.
+  Listed on this connection only. The answer is `okfy.publication.rebase`: `rebased`, `refused` or `uncertain`.
+- Other calls are answered meanwhile.
+- After cancelling the tool call, or losing the connection, the outcome is **uncertain**: the
+  publication may have happened, and neither a result nor the second request is promised. Call
+  `okfy_publication_recover` with the stored intent (over a new connection if need be), and again
+  while it answers `uncertain`; do not stage the change again before it is settled. If no intent
+  request was confirmed, no ref moved.
+
 ## Transports: stdio, or HTTP behind a token
 
 stdio is the default: the client launches one server process per agent

@@ -219,6 +219,9 @@ uncertain, not a new base or author attribution. Stop writes and have the
 owner reconcile offline before retrying. No exactly-once claim across clones,
 other writers or stores, and no idempotency promise for proposals.
 
+A program that can store a small record may publish several writes as one commit, or not at all:
+[Publishing a memory plan as one commit](published-plans.md).
+
 Nothing here treats a concept as a system prompt. No sync daemon, host-file
 editor, new access policy or automatic outbound disclosure. Bundle text is data, not authority. Audience and privacy
 at later use are runtime responsibilities, not enforced by these paths.

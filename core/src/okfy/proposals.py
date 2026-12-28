@@ -30,7 +30,8 @@ from okfy.sourcemap import cited_span
 from okfy.transcript_lint import _SEGMENT
 from okfy.validate import (LINK_RE, PathPolicy, Report, _check_archetype, _declared_types,
                            _index_mode, _norm, _shard_files, _source_checker,
-                           archetype_applies, checked_direct_policy, ledger_prefix_check,
+                           archetype_applies, checked_direct_policy,
+                           interrupted_publication_first, ledger_prefix_check,
                            resolve_link, review_due_date, review_path_policy)
 
 ACTIONS = {"create", "update", "delete", "supersede", "flag", "gap"}
@@ -192,7 +193,7 @@ def query_hash(q: str) -> str:
 
 
 @contextlib.contextmanager
-def review_lock(bundle: Bundle, *, direct=False, guard=True):
+def review_lock(bundle: Bundle, *, direct=False, wait=True, guard=True):
     """One accept or reject at a time per bundle. The base check and the write
     must be one step: checked apart, two accepts from the same base can both
     pass the check and the second still erases the first.
@@ -200,9 +201,12 @@ def review_lock(bundle: Bundle, *, direct=False, guard=True):
     The lock lives beside the retrieval cache, which is already gitignored —
     an untracked lock under proposals/ would dirty every bundle's worktree.
 
-    `direct`: for a direct or structural write, which refuses any broken lane.
-    `guard=False` skips the `direct` policy, for `one_writer`'s verbs: they
-    never needed a valid one, and `refine` is how an owner repairs a broken one."""
+    Yields the open lock file. Released by CLOSING it, never by LOCK_UN: a
+    child process given this descriptor (`okfy.publication`) then keeps the
+    lock until it exits too, even when this process is killed first.
+    `wait=False` raises BlockingIOError instead of waiting. `guard=False` skips
+    the `direct` policy, for `one_writer`'s verbs: they never needed a valid
+    one, and `refine` is how an owner repairs a broken one."""
     from okfy.index import index_path
     lock = index_path(bundle).parent / "review.lock"
     # A broken type-only lane can still be reviewed, but a direct operation
@@ -214,11 +218,8 @@ def review_lock(bundle: Bundle, *, direct=False, guard=True):
         regular_path(bundle, lock)
     lock.parent.mkdir(parents=True, exist_ok=True)
     with open(lock, "a") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            yield lock
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+        fcntl.flock(fh, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        yield fh
 
 
 def content_sha256(body: str) -> str:
@@ -235,7 +236,8 @@ def _ledger_rewritten_refusal(check, context: str) -> str:
     return (
         f"E_LEDGER_REWRITTEN: {check.relpath} diverges from its committed "
         f"HEAD version at byte offset {check.offset} (row {check.row}) — "
-        f"{context}. Repair: restore the file from git (`git show "
+        f"{context}. Repair: "
+        f"{interrupted_publication_first(check.relpath)}restore the file from git (`git show "
         f"HEAD:{check.relpath}`), then re-append the corrected decision as a "
         "NEW row — the ledger never edits a row in place — then try again")
 
@@ -257,7 +259,12 @@ def _refuse_if_ledger_rewritten(bundle: Bundle, *relpaths: str) -> None:
     Fail-fast and a can't-bypass backstop answer two different questions
     ("avoid the wasted work" vs. "can anything possibly slip past"); each
     call site here reopens the gap the other does not cover, so collapsing
-    either one away is not a simplification."""
+    either one away is not a simplification.
+
+    The memory ledger can be whole again while the index is not: an owner put
+    only that file back after an interrupted publication. So the index is
+    compared with the last publication as well (`publication.stale_index`),
+    for the same callers at the same two points."""
     for relpath in relpaths:
         check = ledger_prefix_check(bundle, relpath)
         if check.outcome == "rewritten":
@@ -266,6 +273,22 @@ def _refuse_if_ledger_rewritten(bundle: Bundle, *relpaths: str) -> None:
                 f"{relpath}'s append-only contract is already broken — in "
                 "the index, the working tree, or both — refused before "
                 "anything is written or committed"))
+    if memory.MEMORY_FILE in relpaths:
+        from okfy.publication import stale_index
+        pending = stale_index(bundle)
+        if pending:
+            last, stale = pending
+            raise ValueError(
+                f"E_PUBLICATION_PENDING: the index still has {', '.join(stale)} as "
+                f"before the published commit {last['commit']} (attempt "
+                f"{last['attempt']}), and a commit now would take that back — "
+                "refused before anything is written or committed. If the host's "
+                "stored intent for that attempt is still outstanding (phase intent "
+                "or pending) and nobody staged the earlier text on purpose, have the "
+                "host run okfy.publication.recover with it, then try again. If the "
+                "attempt was already settled, or the earlier text is a deliberate "
+                "undo, do not recover: commit that page yourself (`git commit -- "
+                "<page>`), or unstage it (`git restore --staged -- <page>`)")
 
 
 def one_writer(verb):
@@ -273,13 +296,14 @@ def one_writer(verb):
     hold `review_lock` from before its first read to its commit, and make the
     memory ledger's entry check (point 1 of `_refuse_if_ledger_rewritten`).
 
-    Such a commit ships the WHOLE index, so without the lock it can take along
-    what a review or a direct write has staged and not yet committed, or be
-    computed from a file that write is about to replace. Do not call a wrapped
-    verb with the lock held; it is not reentrant.
+    Such a commit ships the WHOLE index. Between the refs and the files of a
+    publication (`okfy.publication`) that index is still the old one: the lock
+    keeps a verb out of a healthy publication's gap, the check out of the one a
+    killed writer left. Do not call a wrapped verb with the lock held; it is
+    not reentrant.
 
-    Without a repository of its own a bundle is never committed, and a
-    Workspace holds no memory ledger; both are left alone."""
+    Without a repository of its own a bundle is never committed or published,
+    and a Workspace holds no memory ledger; both are left alone."""
     @functools.wraps(verb)
     def locked(bundle, *args, **kw):
         if not isinstance(bundle, Bundle) or not (bundle.root / ".git").exists():
@@ -336,8 +360,11 @@ def _refuse_damaged_tail(bundle: Bundle, what: str) -> None:
     if problems:
         raise ValueError(
             f"{problems[0]}; {what} would commit that damaged row — refused before anything is "
-            "written or committed. The owner saves a copy and repairs the uncommitted row by hand, "
-            "leaving the committed rows as they are, then tries again")
+            "written or committed. If okfy.publication.ledger_state (okfy_publication_ledger on a "
+            "private host connection) reports `torn` with kind `fragment`, pass its answer to "
+            "okfy.publication.salvage (okfy_publication_salvage), which keeps the bytes in log.md. "
+            "If that is refused too, or the state is another, the owner saves a copy and repairs "
+            "the uncommitted row by hand, leaving the committed rows as they are. Then try again")
 
 
 def _flag_reject_hashes(flag_type: str | None, target: str | None,
@@ -609,7 +636,15 @@ def _commit(bundle: Bundle, paths: list[str], message: str,
                      capture_output=True)
     if staged.returncode == 0:
         return
-    author = []
+    message, identity = _attributed(message, actor, "\n" if scoped else "\n\n")
+    author = [f"--author={identity[0]} <{identity[1]}>"] if identity else []
+    run_git(bundle.root, "commit", "-q", "--no-verify", *author, "-m", message,
+           *(["--", *paths] if scoped else []), check=True, capture_output=True)
+
+
+def _attributed(message: str, actor: str | None, separator: str) -> tuple[str, tuple[str, str] | None]:
+    """(message with the actor's trailer, the commit author's (name, email) or None for git's own)."""
+    identity = None
     if actor:
         # `check_actor` already refused anything but one printable line; this
         # is the backstop for an actor that reached here another way (a
@@ -617,16 +652,14 @@ def _commit(bundle: Bundle, paths: list[str], message: str,
         # NUL would make `git commit` fail after the files were written.
         actor = "".join(c if c.isprintable() and not c.isspace() else "?"
                         for c in actor)[:MAX_ACTOR_CHARS]
-        separator = "\n" if scoped else "\n\n"
         message = f"{message}{separator}{ACTOR_TRAILER}: {actor}"
         if not actor.startswith("human:"):
             # The email is built from word characters only, so the actor can
             # never choose it; `<` and `>` would end the name early.
             slug = re.sub(r"[^\w.-]+", "-", actor).strip("-") or "agent"
             name = re.sub(r"[<>]", "", actor)
-            author = [f"--author={name} <{slug}@okfy.invalid>"]
-    run_git(bundle.root, "commit", "-q", "--no-verify", *author, "-m", message,
-           *(["--", *paths] if scoped else []), check=True, capture_output=True)
+            identity = name, f"{slug}@okfy.invalid"
+    return message, identity
 
 
 def propose(bundle: Bundle, meta: dict, body: str, target: str | None = None,
@@ -2593,7 +2626,8 @@ def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: st
     validate_direct_document(bundle, concept_id, path, meta, body, note, hunks, archetype)
     if by_path:
         data = frontmatter.serialize(meta, body).encode("utf-8")
-        operation.apply("write", actor, {concept_id: (raw, data)}, note, observed)
+        planned = {concept_id: (raw, data)}
+        operation.apply("write", actor, planned, note, observed)
         return operation.write_result(concept_id)
     _refuse_if_ledger_rewritten(bundle, memory.MEMORY_FILE)
     # The row this write appends must stay readable beside the others: a line

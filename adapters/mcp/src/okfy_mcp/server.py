@@ -187,6 +187,11 @@ def build_server(path: Path, journal: Path | None = None,
         or time, else as written), so a reader can tell a long or stale page
         before opening it.
 
+        A Ukrainian word also matches its other forms (common endings, and at
+        less weight a changed vowel or consonant: стіл/столу), and an
+        apostrophe inside it may be any of the usual marks. Not every form is
+        covered. Other languages match exactly.
+
         Scope (bundle mode only; a workspace refuses prefix, exclude_prefix and
         commit). prefix searches one folder of concept IDs, e.g. notes/, ranked as
         if it were the whole bundle; exclude_prefix leaves one out. commit (a full commit ID) searches the pages

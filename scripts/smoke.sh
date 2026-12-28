@@ -931,4 +931,20 @@ for bad in ("HEAD", "f" * 40):
 PY
 echo "SMOKE NEG query commit: PASS"
 
+step "Ukrainian word forms: a search finds the word in another case"
+printf -- "---\ntype: Note\ntitle: d\ndescription: d\n---\n\nЦіна запису, пам’яті й стола.\n" > "$NR/notes/forms.md"
+python - "$NR" <<'PY' || fail "a Ukrainian form was missed, or another word was taken for one"
+import sys
+from okfy.bundle import Bundle
+from okfy.query import query
+def found(text):
+    return [h["id"] for h in query(Bundle(sys.argv[1]), text)["results"]]
+for asked in ("ціною", "записами", "пам'ять", "стіл"):
+    assert found(asked) == ["notes/forms"], asked
+# NEG: words that only look alike.
+for asked in ("цінність", "підпис", "столиця"):
+    assert found(asked) == [], asked
+PY
+echo "SMOKE NEG word forms: PASS"
+
 printf '\nSMOKE OK\n'

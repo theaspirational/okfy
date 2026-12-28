@@ -1,4 +1,4 @@
-"""okfy_query searches one folder or one commit, and one bad page hides no other."""
+"""okfy_query finds Ukrainian word forms, and searches one folder or one commit."""
 import hashlib
 import json
 import math
@@ -8,8 +8,10 @@ import subprocess
 import pytest
 
 from okfy import frontmatter, index
+from okfy.bm25 import BM25, NEAR_WEIGHT, tokenize
 from okfy.bundle import Bundle
 from okfy.query import query
+from okfy.words import stem
 from okfy_mcp import handlers
 from okfy_mcp.resolve import Target
 from okfy_mcp.server import build_server
@@ -51,6 +53,55 @@ def bodies(root, **texts: str) -> None:
 
 def ids(root, text, **kw) -> list[str]:
     return [h["id"].removeprefix("notes/") for h in query(Bundle(root), text, **kw)["results"]]
+
+
+# ------------------------------------------------------------ word forms
+@pytest.mark.parametrize("asked", ["пам'ять", "ПАМ’ЯТІ", "памʼять", "пам`ять", "память"])
+def test_an_apostrophe_is_part_of_the_word_whichever_mark_it_is(root, asked):
+    bodies(root, a="Пам'ять", b="памʼяті", c="пам’яттю", split="пам ять яті", other="пам’ятник")
+    assert sorted(ids(root, asked)) == ["a", "b", "c"]
+
+
+def test_endings_match_both_ways_and_look_alikes_do_not(root):
+    forms = ["ціна", "ціни", "ціні", "ціну", "ціною", "цін", "цінам", "цінами", "цінах"]
+    others = ["цінність", "оцінка", "цінник", "ціль", "рука", "річка"]
+    bodies(root, **{f"w{i}": w for i, w in enumerate(forms + others)})
+    for asked in forms:
+        assert sorted(ids(root, asked, n=50)) == sorted(f"w{i}" for i in range(len(forms)))
+    for asked in ("підпис", "місток", "як"):
+        assert ids(root, asked) == []
+
+
+@pytest.mark.parametrize("one, other", [("стіл", "столу"), ("книга", "книзі"), ("зв'язок", "зв’язку"), ("піч", "печі")])
+def test_a_spelling_alternation_is_found_below_the_exact_form_in_both_directions(root, one, other):
+    bodies(root, a=one, b=other, c="столику книжка печиво")
+    assert ids(root, one) == ["a", "b"]
+    assert ids(root, other) == ["b", "a"]
+    out = query(Bundle(root), one)["results"]
+    assert out[1]["score"] / out[0]["score"] == pytest.approx(NEAR_WEIGHT, abs=2e-3)
+
+
+def test_several_forms_of_one_word_are_one_term(root):
+    bodies(root, a="ціна запису", b="запис")
+    assert query(Bundle(root), "ціна ціни ціну")["results"] == query(Bundle(root), "ціна")["results"]
+
+
+def test_other_languages_and_identifiers_match_exactly_as_before(root):
+    for word in ("releases", "rc", "don", "жыў", "ёлка", "так", "task1"):
+        assert stem(word) == word
+    assert tokenize("Don't `quote' rc.4 O’Neil") == ["don", "t", "quote", "rc", "4", "o", "neil"]
+    bodies(root, a="release rc.4 TASK-7", b="releases rc.5")
+    assert ids(root, "release") == ["a"]
+    assert ids(root, "rc.4") == ["a", "b"]           
+
+
+def test_the_score_of_english_is_plain_bm25():
+    docs = [["price", "list", "price"], ["price"], ["other", "words", "here", "now"]]
+    average = sum(map(len, docs)) / 3
+    def expected(f, length):
+        return math.log(1 + 1.5 / 2.5) * f * 2.5 / (f + 1.5 * (0.25 + 0.75 * length / average))
+    found = dict(BM25(docs).search(["price"]))
+    assert found == {0: pytest.approx(expected(2, 3)), 1: pytest.approx(expected(1, 1))}
 
 
 # ------------------------------------------------------------ folder
@@ -139,17 +190,17 @@ def test_a_page_that_does_not_parse_is_found_by_its_text_and_hides_no_other(root
 
 @pytest.mark.anyio
 async def test_the_tool_offers_the_new_arguments_and_all_are_optional(root):
-    write(root, {"notes/a": page(body="garden"), "core/b": page(body="garden")})
+    write(root, {"notes/a": page(body="Пам’ять rc.4"), "core/b": page(body="пам'ять")})
     v = commit(root)
     server = build_server(root)
     tool = next(t for t in await server.list_tools() if t.name == "okfy_query")
     assert tool.inputSchema["required"] == ["text"]
     assert {"prefix", "commit"} <= tool.inputSchema["properties"].keys()
-    answer = await server.call_tool("okfy_query", {"text": "garden", "prefix": "notes/", "commit": v})
+    answer = await server.call_tool("okfy_query", {"text": "пам'яттю", "prefix": "notes/", "commit": v})
     out = json.loads(answer[0].text)
     assert [h["id"] for h in out["results"]] == ["notes/a"]
     assert (out["prefix"], out["commit"]) == ("notes/", v)
-    assert out["results"][0]["matched"]["terms"] == ["garden"]
+    assert out["results"][0]["matched"]["terms"] == ["памяттю"]
 
 
 @pytest.fixture
@@ -188,6 +239,18 @@ def test_searches_of_two_folders_in_turn_parse_each_page_once(root, monkeypatch)
     (root / "notes/b.md").unlink()
     entries("notes/")
     assert {e["id"] for e in index._searched.values()} == {"notes/a", "notes/meetings/r"}
+
+
+def test_a_cache_written_before_the_apostrophe_was_one_word_is_not_searched(root):
+    """A bundle packaged by the OKFy before this search, and no page changed since."""
+    bodies(root, a="пам'ять")
+    built = index.build_index(Bundle(root))
+    for e in built["concepts"]:
+        e["tokens"] = [w for t in e["tokens"] for w in (("пам", "ять") if t == "память" else (t,))]
+    old = {**built, "schema": "okfy-index@2", "content_fingerprint": index.content_digest(built["concepts"])}
+    (root / "meta/package.json").write_text("{}")
+    index.save_index(Bundle(root), old)
+    assert ids(root, "пам'ять") == ["a"]
 
 
 def test_a_page_and_the_listing_can_be_read_at_a_commit_too(root):

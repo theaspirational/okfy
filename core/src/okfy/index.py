@@ -12,7 +12,8 @@ FIELD_WEIGHTS = {"title": 3, "aliases": 3, "tags": 2, "description": 2, "body": 
 # @2: entries may carry period_start / period_end (dated concepts). A cache
 # written by @1 code would lack them while still looking fresh, so the bump
 # makes such a cache "foreign-schema" and readers rebuild in memory.
-INDEX_SCHEMA = "okfy-index@2"
+# @3: `пам'ять` is one token, which a search over the tokens of @2 would miss.
+INDEX_SCHEMA = "okfy-index@3"
 PERIOD_FIELDS = ("period_start", "period_end")
 
 

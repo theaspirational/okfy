@@ -2,7 +2,7 @@
 rows pin their maps_to concepts first (via: lexicon); BM25 over the expanded
 query fills the rest. Stale concepts stay visible but marked — no demotion."""
 from okfy import frontmatter, lexicon
-from okfy.bm25 import BM25, query_terms, tokenize
+from okfy.bm25 import BM25, matched, query_terms, tokenize
 from okfy.bundle import Bundle, CommittedBundle, Concept, page_text
 from okfy.index import load_index, period_value, search_entries
 from okfy.validate import external_links
@@ -168,9 +168,10 @@ def search_pool(pool: list[dict], pins: list[str], text: str, n: int,
     Every hit carries `matched_terms`: the query's terms (stopwords dropped
     unless the whole query is a title or alias in the pool; lexicon
     expansion included) found anywhere in the concept — title,
-    aliases, tags, description or body. `raw` is the user's own query when
-    `text` is its expansion: the whole-query name check compares the words
-    the user typed, not what a lexicon or crosswalk appended."""
+    aliases, tags, description or body — in any form okfy.words knows. `raw`
+    is the user's own query when `text` is its expansion: the whole-query name
+    check compares the words the user typed, not what a lexicon or crosswalk
+    appended."""
     by_id = {c["id"]: c for c in pool}
     qt = query_terms(text, domain_tokens(pool, text if raw is None else raw))
     results = [dict(_hit(by_id[p]), via="lexicon") for p in pins if p in by_id][:n]
@@ -179,7 +180,7 @@ def search_pool(pool: list[dict], pins: list[str], text: str, n: int,
     results += [_hit(rest[i], round(s, 3))
                 for i, s in bm.search(qt, max(0, n - len(results)))]
     for h in results:
-        h["matched_terms"] = sorted(set(qt) & set(by_id[h["id"]]["tokens"]))
+        h["matched_terms"] = sorted({t.text for t in matched(qt, set(by_id[h["id"]]["tokens"]))})
     return results
 
 

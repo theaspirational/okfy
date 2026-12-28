@@ -131,7 +131,12 @@ all present, so one reader handles both lanes); a fallback is the
 `okfy_propose` response plus `channel`; a refusal is `{error, message,
 way_out}`, plus `current_sha256` on `E_WRITE_BASE_MOVED` only.
 
-## Searching one folder or one commit
+## Scope and words of a search
+
+A Ukrainian word matches its other forms, on every search: `ціну` finds `ціна`, and `пам'ять` finds `памʼяті`
+whichever apostrophe mark either side typed. A changed vowel or consonant (`стіл` / `столу`, `книга` / `книзі`)
+counts at 0.4 of an exact match. The rules are in `okfy.words`, need no dictionary, and leave a word of any other
+alphabet exact.
 
 `okfy_query` takes, all optional and in bundle mode:
 

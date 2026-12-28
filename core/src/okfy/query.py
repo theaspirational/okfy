@@ -1,16 +1,21 @@
 """Retrieval: lexicon-expanded BM25 over the index (ADR-0013). Accepted lexicon
 rows pin their maps_to concepts first (via: lexicon); BM25 over the expanded
 query fills the rest. Stale concepts stay visible but marked — no demotion."""
-from okfy import lexicon
+from okfy import frontmatter, lexicon
 from okfy.bm25 import BM25, query_terms, tokenize
-from okfy.bundle import Bundle, Concept
-from okfy.index import load_index, period_value
+from okfy.bundle import Bundle, CommittedBundle, Concept, page_text
+from okfy.index import load_index, period_value, search_entries
 from okfy.validate import external_links
 
 
+def _shown(v) -> str:
+    """A title or description as text: YAML reads `title: 2026-12-15` as a date and `title:` as nothing."""
+    return v if isinstance(v, str) else "" if v is None else str(v)
+
+
 def _hit(c: dict, score: float | None = None) -> dict:
-    h = {"id": c["id"], "type": c["type"], "title": c["title"],
-         "description": c["description"], "score": score}
+    h = {"id": c["id"], "type": c["type"], "title": _shown(c["title"]),
+         "description": _shown(c["description"]), "score": score}
     if c.get("stale"):
         h["stale"] = True
         h["stale_reason"] = c.get("stale_reason", "")
@@ -22,6 +27,20 @@ def _hit(c: dict, score: float | None = None) -> dict:
 
 SORTS = ("relevance", "period", "period_desc")
 E_PERIOD = "E_QUERY_PERIOD"
+E_PREFIX = "E_QUERY_PREFIX"
+E_COMMIT = "E_QUERY_COMMIT"
+
+
+def folder_prefix(value: str | None) -> str:
+    """A `prefix` argument as the start every ID in that folder has: `notes`
+    and `notes/` both mean the folder, so never `notes-old/x`."""
+    if value is None:
+        return ""
+    folder = value.removesuffix("/")
+    if any(part in ("", ".", "..") for part in folder.split("/")):
+        raise ValueError(f"{E_PREFIX}: prefix {value!r} is not a folder of concept IDs "
+                         "— pass the start of the IDs, e.g. notes/ or notes/2026/")
+    return folder + "/"
 
 
 def period_bound(value: str | None, *, end: bool) -> str | None:
@@ -72,16 +91,16 @@ def page_facts(bundle: Bundle, hit: dict) -> dict:
     else as written). Read from the page, not the index: adding them there
     would move the retrieval fingerprint every recorded eval is pinned to.
     A page that cannot be read adds nothing."""
+    raw = bundle.page(hit["id"])
+    if raw is None:
+        return hit
+    hit["bytes"] = len(raw)
     try:
-        c = bundle.get(hit["id"])
-        size = c.path.stat().st_size if c is not None else None
-    except Exception:  # unreadable or unparsable page: the hit stays as it was
+        meta, _ = frontmatter.parse(page_text(raw))
+    except frontmatter.FrontmatterError:
         return hit
-    if c is None:
-        return hit
-    hit["bytes"] = size
     for f in PAGE_FACT_FIELDS:
-        v = c.meta.get(f)
+        v = meta.get(f)
         if v is None or v == "":
             continue
         hit[f] = period_value(v) or str(v)
@@ -169,18 +188,31 @@ def query(bundle: Bundle, text: str, type_: str | None = None, tag: str | None =
           include_stale: bool = True, *,
           exclude_type: str | list[str] | tuple[str, ...] | None = None,
           period_from: str | None = None, period_to: str | None = None,
-          sort: str = "relevance") -> dict:
+          sort: str = "relevance", prefix: str | None = None, commit: str | None = None,
+          exclude_prefix: str | None = None) -> dict:
+    """`prefix`: only the concepts of that folder of IDs, which are then the whole
+    corpus for the ranking; `exclude_prefix`: none of that one. `commit`: search that commit of the bundle's repository
+    and not its files. The answer repeats `prefix` and `commit`, so a caller
+    can tell an OKFy that did not know them."""
     if sort not in SORTS:           # refuse before any work is done
         raise ValueError(f"{E_PERIOD}: sort {sort!r} is not one of {', '.join(SORTS)}")
-    pool = filter_pool(load_index(bundle), type_, tag, include_meta, include_stale,
-                       exclude_type=exclude_type, period_from=period_from,
+    folder = folder_prefix(prefix)
+    if commit is not None:
+        bundle = CommittedBundle(bundle.root, commit)
+    pool = filter_pool({"concepts": search_entries(bundle, folder)}, type_, tag, include_meta,
+                       include_stale, exclude_type=exclude_type, period_from=period_from,
                        period_to=period_to)
+    if exclude_prefix is not None:
+        left_out = folder_prefix(exclude_prefix)
+        pool = [c for c in pool if not c["id"].startswith(left_out)]
     eff = lexicon.expand(lexicon.load_rows(bundle) if expand else [], text)
     hits = search_pool(pool, eff["pins"], eff["expanded_query"], n, raw=text)
     for h in hits:
         page_facts(bundle, h)
     return {"results": sort_hits(hits, sort),
-            "expanded_query": eff["expanded_query"], "notes": eff["notes"]}
+            "expanded_query": eff["expanded_query"], "notes": eff["notes"],
+            **({"prefix": folder} if prefix is not None else {}),
+            **({"commit": commit} if commit is not None else {})}
 
 
 def show(bundle: Bundle, concept_id: str) -> Concept:

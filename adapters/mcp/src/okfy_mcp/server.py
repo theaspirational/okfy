@@ -112,7 +112,9 @@ def build_server(path: Path, journal: Path | None = None,
                    passage_tokens: int = DEFAULT_PASSAGE_TOKENS,
                    exclude_type: list[str] | None = None,
                    period_from: str | None = None, period_to: str | None = None,
-                   sort: str = "relevance") -> dict:
+                   sort: str = "relevance", prefix: str | None = None,
+                   commit: str | None = None,
+                   exclude_prefix: str | None = None) -> dict:
         """Search this OKFy bundle/workspace. Returns ranked snippets
         (id, type, title, description, score) plus expanded_query + notes.
         On a workspace, results are federated: grouped by role
@@ -183,7 +185,14 @@ def build_server(path: Path, journal: Path | None = None,
         its concept file, and verified_at / expires when the page's
         frontmatter sets them (as UTC timestamps where they parse as a date
         or time, else as written), so a reader can tell a long or stale page
-        before opening it."""
+        before opening it.
+
+        Scope (bundle mode only; a workspace refuses prefix, exclude_prefix and
+        commit). prefix searches one folder of concept IDs, e.g. notes/, ranked as
+        if it were the whole bundle; exclude_prefix leaves one out. commit (a full commit ID) searches the pages
+        of that commit of the bundle's repository, not the files; a commit or
+        page git cannot give whole is refused with E_QUERY_COMMIT. The answer
+        repeats prefix and commit as they were applied."""
         out = handlers.safe_call(handlers.h_query, target, text, type_=type,
                                  tag=tag, n=n, expand=expand,
                                  include_stale=include_stale,
@@ -191,7 +200,8 @@ def build_server(path: Path, journal: Path | None = None,
                                  passages=passages, passage_tokens=passage_tokens,
                                  exclude_type=exclude_type,
                                  period_from=period_from, period_to=period_to,
-                                 sort=sort)
+                                 sort=sort, prefix=prefix, commit=commit,
+                                 exclude_prefix=exclude_prefix)
         if jrnl is not None and "error" not in out:
             top_ids = handlers.surfaced_ids(out)
             jrnl.write("query", query_sha256=query_sha256(text),
@@ -203,7 +213,8 @@ def build_server(path: Path, journal: Path | None = None,
     def okfy_show(concept_id: str | None = None,
                   concept_ids: list[str] | None = None, max_chars: int = 20000,
                   max_tokens: int = render.DEFAULT_SHOW_MAX_TOKENS,
-                  section: str | None = None, outline: bool = False) -> dict:
+                  section: str | None = None, outline: bool = False,
+                  commit: str | None = None) -> dict:
         """Fetch one full concept by id. On a workspace use a namespaced id
         like 'member:glossary/gamma'. section (a '## <heading>' text, matched
         case-insensitively) returns only that block — use it to drill in
@@ -228,11 +239,15 @@ def build_server(path: Path, journal: Path | None = None,
         (up to 5 per concept, `neighbours_omitted` counts the rest) are the
         concept's own outgoing links resolved to {id, description} ONLY —
         no bodies. A single concept_id call is unchanged: same shape as
-        before, plus the additive `notice` key."""
+        before, plus the additive `notice` key.
+
+        commit (a full commit ID, with concept_id only) reads the page as it
+        is in that commit of the bundle's repository, not the file; the
+        answer repeats it."""
         out = handlers.safe_call(handlers.h_show, target, concept_id=concept_id,
                                  concept_ids=concept_ids, max_chars=max_chars,
                                  max_tokens=max_tokens, section=section,
-                                 session=session, outline=outline)
+                                 session=session, outline=outline, commit=commit)
         if jrnl is not None and "error" not in out:
             # Journal what was actually shown, not the caller's raw
             # parameters: for a multi-id call, `concept_id` is ignored by
@@ -291,7 +306,8 @@ def build_server(path: Path, journal: Path | None = None,
     @mcp.tool()
     def okfy_overview(type: str | None = None, max_items: int = 50,
                       max_chars: int = 20000, shard: str | None = None,
-                      offset: int = 0, listing: bool = False) -> dict:
+                      offset: int = 0, listing: bool = False,
+                      commit: str | None = None) -> dict:
         """The bundle's index (or the workspace's member list). Read this first
         for progressive disclosure — never bulk-read concepts. With no type
         and no shard, returns the index text as `index`: the exact slice
@@ -331,11 +347,14 @@ def build_server(path: Path, journal: Path | None = None,
         entries and matching page identities, retry changed scans and verify
         selected show digests. Scans/pages are not atomic snapshots or fences;
         even empty unreadable cannot rule out concurrent filesystem changes.
-        meta/ concepts are listed too; proposals/drafts are not.
+        meta/ concepts are listed too; proposals/drafts are not. commit (a
+        full commit ID, with listing only) lists the pages of that commit of
+        the bundle's repository instead: every page of the listing is then of
+        one version, and the answer repeats commit.
         Exclusive with shard."""
         out = handlers.safe_call(handlers.h_overview, target, type_=type,
                                  max_items=max_items, max_chars=max_chars,
-                                 shard=shard, offset=offset, listing=listing)
+                                 shard=shard, offset=offset, listing=listing, commit=commit)
         if jrnl is not None and "error" not in out:
             jrnl.write("overview")
         return out

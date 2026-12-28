@@ -901,4 +901,34 @@ assert hit["verified_at"] == "2026-02-03T00:00:00Z", hit
 PY
 rm -r "$BUNDLE/meetings"
 
+step "okfy_query prefix and commit: one folder, or the pages of one commit"
+NR="$WORK/scope-okf"
+mkdir -p "$NR/meta" "$NR/notes" "$NR/glossary"
+printf -- '---\ntype: Purpose\ntitle: Scope\ndescription: d\n---\n\nScope.\n' > "$NR/meta/purpose.md"
+printf -- '---\ntype: Note\ntitle: Desk\ndescription: d\n---\n\nGamma was high.\n' > "$NR/notes/desk.md"
+printf -- '---\ntype: Term\ntitle: Gamma\ndescription: d\n---\n\nGamma.\n' > "$NR/glossary/gamma.md"
+git -C "$NR" init -q && git -C "$NR" add -A && git -C "$NR" commit -qm one
+SHA="$(git -C "$NR" rev-parse HEAD)"
+printf -- '---\ntype: Note\ntitle: Desk\ndescription: d\n---\n\nQuiet day.\n' > "$NR/notes/desk.md"
+printf 'gamma, and no frontmatter\n' > "$NR/notes/bare.md"
+python - "$NR" "$SHA" <<'PY' || fail "prefix or commit searched something else"
+import sys
+from okfy_mcp import handlers as h
+from okfy_mcp.resolve import Target
+t, sha = Target(sys.argv[1]), sys.argv[2]
+def ids(**kw):
+    return sorted(hit["id"] for hit in h.h_query(t, "gamma", **kw)["results"])
+# A page that does not parse is found by its text and fails nothing.
+assert ids() == ["glossary/gamma", "notes/bare"], ids()
+assert ids(prefix="notes/") == ["notes/bare"]
+assert ids(exclude_prefix="notes/") == ["glossary/gamma"]
+assert ids(commit=sha) == ["glossary/gamma", "notes/desk"]
+assert "high" in h.h_show(t, "notes/desk", commit=sha)["content"]
+# NEG: a branch name, or a commit that is not there, is an error and never a shorter answer.
+for bad in ("HEAD", "f" * 40):
+    out = h.safe_call(h.h_query, t, "gamma", commit=bad)
+    assert out["error"] == "E_QUERY_COMMIT" and "results" not in out, out
+PY
+echo "SMOKE NEG query commit: PASS"
+
 printf '\nSMOKE OK\n'

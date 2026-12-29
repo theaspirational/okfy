@@ -1042,5 +1042,104 @@ assert (b.root / "notes/one.md").is_file() and (b.root / "notes/two.md").is_file
 assert not git("status", "--porcelain", "notes", "log.md") and not os.listdir(scratch)
 PY
 echo "SMOKE NEG plan: PASS"
+step "okfy_query over dated concepts: a period window, a type left out, page facts on every hit"
+mkdir -p "$BUNDLE/meetings"
+printf -- '---\ntype: Meeting\ntitle: Theta call\nperiod_start: 2026-01-31T23:30:00-02:00\nverified_at: 2026-02-03\n---\n\nTheta.\n' \
+  > "$BUNDLE/meetings/late.md"
+printf -- '---\ntype: Meeting\ntitle: Theta plan\nperiod_start: 2026-01-15\nperiod_end: 2026-01-16\n---\n\nTheta.\n' \
+  > "$BUNDLE/meetings/early.md"
+python - "$BUNDLE" <<'PY' || fail "dated concepts were not filtered, sorted or described"
+import sys
+from pathlib import Path
+from okfy_mcp.handlers import h_query
+from okfy_mcp.resolve import Target
+t = Target(sys.argv[1])
+ids = lambda **kw: [h["id"] for h in h_query(t, "theta", **kw)["results"]]
+assert ids(sort="period_desc") == ["meetings/late", "meetings/early"]
+# 23:30 in UTC-2 is the next day in UTC; the window is read in UTC.
+assert ids(period_from="2026-02-01") == ["meetings/late"] and ids(period_to="2026-01-31") == ["meetings/early"]
+assert ids(exclude_type=["Meeting"]) == []
+hit = h_query(t, "theta", period_from="2026-02-01")["results"][0]
+assert hit["bytes"] == Path(sys.argv[1], "meetings/late.md").stat().st_size, hit
+assert hit["verified_at"] == "2026-02-03T00:00:00Z", hit
+PY
+rm -r "$BUNDLE/meetings"
+
+step "okfy_query prefix and commit: one folder, or the pages of one commit"
+NR="$WORK/scope-okf"
+mkdir -p "$NR/meta" "$NR/notes" "$NR/glossary"
+printf -- '---\ntype: Purpose\ntitle: Scope\ndescription: d\n---\n\nScope.\n' > "$NR/meta/purpose.md"
+printf -- '---\ntype: Note\ntitle: Desk\ndescription: d\n---\n\nGamma was high.\n' > "$NR/notes/desk.md"
+printf -- '---\ntype: Term\ntitle: Gamma\ndescription: d\n---\n\nGamma.\n' > "$NR/glossary/gamma.md"
+git -C "$NR" init -q && git -C "$NR" add -A && git -C "$NR" commit -qm one
+SHA="$(git -C "$NR" rev-parse HEAD)"
+printf -- '---\ntype: Note\ntitle: Desk\ndescription: d\n---\n\nQuiet day.\n' > "$NR/notes/desk.md"
+printf 'gamma, and no frontmatter\n' > "$NR/notes/bare.md"
+python - "$NR" "$SHA" <<'PY' || fail "prefix or commit searched something else"
+import sys
+from okfy_mcp import handlers as h
+from okfy_mcp.resolve import Target
+t, sha = Target(sys.argv[1]), sys.argv[2]
+def ids(**kw):
+    return sorted(hit["id"] for hit in h.h_query(t, "gamma", **kw)["results"])
+# A page that does not parse is found by its text and fails nothing.
+assert ids() == ["glossary/gamma", "notes/bare"], ids()
+assert ids(prefix="notes/") == ["notes/bare"]
+assert ids(exclude_prefix="notes/") == ["glossary/gamma"]
+assert ids(commit=sha) == ["glossary/gamma", "notes/desk"]
+assert "high" in h.h_show(t, "notes/desk", commit=sha)["content"]
+# NEG: a branch name, or a commit that is not there, is an error and never a shorter answer.
+for bad in ("HEAD", "f" * 40):
+    out = h.safe_call(h.h_query, t, "gamma", commit=bad)
+    assert out["error"] == "E_QUERY_COMMIT" and "results" not in out, out
+PY
+echo "SMOKE NEG query commit: PASS"
+
+step "Ukrainian word forms: a search finds the word in another case"
+printf -- "---\ntype: Note\ntitle: d\ndescription: d\n---\n\nЦіна запису, пам’яті й стола.\n" > "$NR/notes/forms.md"
+python - "$NR" <<'PY' || fail "a Ukrainian form was missed, or another word was taken for one"
+import sys
+from okfy.bundle import Bundle
+from okfy.query import query
+def found(text):
+    return [h["id"] for h in query(Bundle(sys.argv[1]), text)["results"]]
+for asked in ("ціною", "записами", "пам'ять", "стіл"):
+    assert found(asked) == ["notes/forms"], asked
+# NEG: words that only look alike.
+for asked in ("цінність", "підпис", "столиця"):
+    assert found(asked) == [], asked
+PY
+echo "SMOKE NEG word forms: PASS"
+
+step "okfy_query whole_words: a version, an id and a path are one word"
+printf -- '---\ntype: Note\ntitle: d\ndescription: d\n---\n\nShipped v0.32.0-rc.4 for TASK-123, see site/docs/setup.md.\n' > "$NR/notes/release.md"
+printf -- '---\ntype: Note\ntitle: d\ndescription: d\n---\n\nThe rc 4 and rc.40, task 123, docs setup.\n' > "$NR/notes/pieces.md"
+python - "$NR" <<'PY' || fail "whole_words matched the pieces of a word, or missed the word"
+import sys
+from okfy.bundle import Bundle
+from okfy.query import query
+def found(text, **kw):
+    return sorted(h["id"] for h in query(Bundle(sys.argv[1]), text, **kw)["results"])
+for asked in ("rc.4", "TASK-123", "docs/setup.md"):
+    assert found(asked, whole_words=True) == ["notes/release"], asked
+    assert "notes/pieces" in found(asked), asked      # without the flag, by its pieces as before
+assert found("rc.7", whole_words=True) == []          # NEG
+PY
+echo "SMOKE NEG whole words: PASS"
+
+step "okfy_query excerpt_tokens: the text around the match, within its budget"
+python - "$NR" <<'PY' || fail "the excerpt missed the match, ran over its budget or showed a field"
+import sys
+from pathlib import Path
+from okfy.bundle import Bundle
+from okfy.query import query
+root = Path(sys.argv[1])
+(root / "notes/long.md").write_text("---\ntype: Note\ntitle: d\ndescription: d\nowner: vanna\n---\n\n"
+                                    + "word " * 300 + "The vanna exposure. " + "word " * 300)
+hit, = query(Bundle(root), "vanna", excerpt_tokens=12)["results"]
+assert "The vanna exposure." in hit["excerpt"] and len(hit["excerpt"]) <= 48, hit
+assert hit["excerpt"].startswith("… ") and hit["excerpt"].endswith(" …") and "owner" not in hit["excerpt"], hit
+assert "excerpt" not in query(Bundle(root), "vanna")["results"][0]
+PY
 
 printf '\nSMOKE OK\n'

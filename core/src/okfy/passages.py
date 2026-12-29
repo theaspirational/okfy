@@ -46,7 +46,7 @@ from pathlib import Path
 
 from okfy import frontmatter
 from okfy import query as rank
-from okfy.bm25 import query_terms, tokenize
+from okfy.bm25 import matched, query_terms, tokenize
 from okfy.index import load_index, source_fingerprint
 from okfy.release import retrieval_code_digest
 from okfy.tokens import count_tokens, token_method
@@ -100,6 +100,11 @@ def passage_identity(passage_tokens: int) -> dict:
     return {"code_sha256": passage_code_digest(), "k": PASSAGE_K,
             "passage_tokens": passage_tokens, "token_method": token_method(),
             "retrieval_code_digest": retrieval_code_digest()}
+
+
+def _held(terms: set[str], tokens: list[str]) -> list[str]:
+    """The terms these tokens hold, in any form the ranking counts."""
+    return [t.text for t in matched(sorted(terms), set(tokens))]
 
 
 def _capture(path: Path) -> bytes:
@@ -257,7 +262,7 @@ def _pick(raw: bytes, qset: set[str], full: int, remaining: int) -> _Pick:
     best = None
     for si, sec in enumerate(sections):
         for ui, (s, e) in enumerate(sec["units"]):
-            score = len(qset & set(tokenize(_extract(lines, s, e))))
+            score = len(_held(qset, tokenize(_extract(lines, s, e))))
             if score and (best is None or score > best[0]):
                 best = (score, si, ui)
     if best is None:
@@ -392,7 +397,7 @@ def select_passages(bundle, text: str, out: dict, *, fp_before: str,
         extract = _extract(pick.lines, pick.start, pick.end)
         remaining -= count_tokens(extract)
         kept.append((real, pick.start, pick.end))
-        tokens = set(tokenize(extract))
+        tokens = tokenize(extract)
         hit["passage_state"] = pick.state
         fragment = {"concept_id": hit["id"], "path": rel,
                     "sha256": hashlib.sha256(raw).hexdigest(),
@@ -402,8 +407,8 @@ def select_passages(bundle, text: str, out: dict, *, fp_before: str,
             fragment["spans_sections"] = True
         fragment["extract"] = extract
         hit["fragment"] = fragment
-        hit["passage_terms"] = {"raw": sorted(raw_terms & tokens),
-                                "lexicon": sorted(lexicon_terms & tokens)}
+        hit["passage_terms"] = {"raw": _held(raw_terms, tokens),
+                                "lexicon": _held(lexicon_terms, tokens)}
     if source_fingerprint(bundle) != fp_before:
         for hit in out["results"]:
             if "fragment" in hit:

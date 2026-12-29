@@ -131,6 +131,10 @@ class Bundle:
                 if raw is not None:
                     yield cid, raw
 
+    def folders(self) -> set[str]:
+        """The top folders that concept IDs start with."""
+        return {p.name for p in self.root.iterdir() if p.is_dir() and _is_concept_path((p.name, "page.md"))}
+
     def page(self, cid: str) -> bytes | None:
         path = self.root / f"{cid}.md"
         try:
@@ -209,6 +213,9 @@ class CommittedBundle(Bundle):
         self._read.update((oid, data) for oid, (_, data) in objects.items())
         for cid, oid in wanted.items():
             yield cid, self._read[oid]
+
+    def folders(self) -> set[str]:
+        return {cid.partition("/")[0] for cid in self._oids if "/" in cid}
 
     def page(self, cid: str) -> bytes | None:
         oid = self._oids.get(cid)

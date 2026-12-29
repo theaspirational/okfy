@@ -116,6 +116,15 @@ def test_whole_words_keeps_versions_ids_and_paths_whole(root):
     assert ids(root, "rc.7") != []
 
 
+def test_a_path_into_a_folder_that_is_not_searched_is_still_a_path(root):
+    write(root, {"core/standing": page(body="Rules."), "notes/desk": page(body="A standing desk with a steel core.")})
+    assert query(Bundle(root), "core/standing", prefix="notes/", whole_words=True)["results"] == []
+    at = commit(root)
+    assert query(Bundle(root), "core/standing", prefix="notes/", whole_words=True, commit=at)["results"] == []
+    # Of a folder that the bundle does not have, the parts are words.
+    assert ids(root, "steel/standing", prefix="notes/", whole_words=True) == ["desk"]
+
+
 @pytest.mark.parametrize("asked", ["bundle-memory/okfy.ts", "extensions/bundle-memory", "acme/agent-host", "5.5", "0.32.0"])
 def test_a_part_of_a_path_or_a_version_without_its_name_is_found(root, asked):
     bodies(root, path="extensions/bundle-memory/okfy.ts of https://github.com/acme/agent-host with gpt-5.5 on v0.32.0",

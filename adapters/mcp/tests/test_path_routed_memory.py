@@ -162,6 +162,79 @@ def seed_text():
     return "---\ntype: Memory\ntitle: Candidate\ndescription: Synthetic\n---\nCandidate."
 
 
+def test_a_failed_write_is_rolled_back_and_a_lost_confirmation_is_replayed(root, monkeypatch):
+    s = build_server(root)
+    cid = "core/new-dir/b"
+    args = dict(concept_id=cid, expect_sha256="absent", content="One.", actor=ACTOR, operation_id=ident())
+    old = git(root, "rev-parse", "HEAD")
+    real = proposals._commit
+
+    def fail(*args, **kwargs):
+        raise OSError("synthetic commit failure")
+
+    monkeypatch.setattr(proposals, "_commit", fail)
+    refused = tool(s, "okfy_write", **args)
+    assert refused["error"] == "E_MEMORY_ROLLBACK" and refused["effect"] == "refused"
+    assert git(root, "rev-parse", "HEAD") == old and git(root, "status", "--porcelain") == b""
+    assert not (root / "core").exists()
+
+    def lost(*args, **kwargs):
+        real(*args, **kwargs)
+        raise OSError("synthetic lost commit confirmation")
+
+    monkeypatch.setattr(proposals, "_commit", lost)
+    uncertain = tool(s, "okfy_write", **args)
+    assert uncertain["effect"] == "uncertain" and "persisted" not in uncertain
+    monkeypatch.setattr(proposals, "_commit", real)
+    done = tool(s, "okfy_write", **args)
+    assert done["effect"] == "committed" and done["replayed"]
+    assert git(root, "status", "--porcelain") == b""
+
+
+def test_a_failed_restore_is_uncertain_and_never_a_success(root, monkeypatch):
+    s = build_server(root)
+    cid, start = "notes/a", sha(root, "notes/a")
+    args = dict(concept_id=cid, expect_sha256=start, content="New.", actor=ACTOR, operation_id=ident())
+    atomic = proposals._atomic_write
+
+    def fail_restore(path, data):
+        if path == root / f"{cid}.md" and evolution.digest(data) == start:
+            raise OSError("synthetic failed restore")
+        atomic(path, data)
+
+    def fail_record(*args, **kwargs):
+        raise OSError("synthetic ledger unavailable")
+
+    monkeypatch.setattr(proposals, "_atomic_write", fail_restore)
+    monkeypatch.setattr(memory, "record", fail_record)
+    head = git(root, "rev-parse", "HEAD")
+    out = tool(s, "okfy_write", **args)
+    assert out["effect"] == "uncertain" and "persisted" not in out
+    assert git(root, "rev-parse", "HEAD") == head and sha(root, cid) != start
+    assert "error" in tool(s, "okfy_write", **args)  # no invented receipt
+
+
+def test_dirty_bytes_staged_files_and_a_bare_row_are_not_a_receipt(root):
+    s = build_server(root)
+    seed(root, "notes/a", "Uncommitted.")
+    args = dict(concept_id="notes/a", expect_sha256=sha(root, "notes/a"), content="New.",
+                actor=ACTOR, operation_id=ident())
+    assert "committed bytes" in tool(s, "okfy_write", **args)["message"]
+    git(root, "restore", "notes/a.md")
+    args["expect_sha256"] = sha(root, "notes/a")
+    seed(root, "dna", "Operator change, staged but not committed.")
+    git(root, "add", "dna.md")
+    staged = git(root, "diff", "--cached")
+    assert "index not clean" in tool(s, "okfy_write", **args)["message"]
+    assert git(root, "diff", "--cached") == staged
+    git(root, "reset", "-q", "--hard")
+    memory.record(Bundle(root), "accept", actor=ACTOR, target="notes/a", proposal=None,
+                  action="update", content_sha256=sha(root, "notes/a"),
+                  receipt={"id": args["operation_id"]})
+    out = tool(s, "okfy_write", **args)
+    assert out["effect"] == "uncertain" and "unsettled ledger" in out["message"]
+
+
 def test_absent_dna_is_not_bootstrapped(root):
     git(root, "rm", "dna.md")
     git(root, "commit", "-qm", "no provisioned dna")
@@ -525,7 +598,7 @@ def test_named_paths_are_bundle_local_and_checked_at_each_door(root):
 
 
 @pytest.mark.parametrize("rules", [
-    {"profile": "evolutionary-memory-v1"}, {"proposal_only": ["charter"]},
+    {"profile": "field-notes"}, {"proposal_only": ["charter"]},
     {"prefixes": []}, {"prefixes": "lab/"}, {"prefixes": [12]},
     {"prefixes": ["lab"]}, {"prefixes": ["../lab/"]}, {"prefixes": ["meta/x/"]},
     {"prefixes": ["Lab/"]}, {"prefixes": ["lab//"]}, {"prefixes": ["units/*/"]},

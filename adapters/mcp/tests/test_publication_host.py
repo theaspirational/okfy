@@ -157,9 +157,9 @@ class Client:
     def answer(self, command, reply):
         """Answers the server's next request, which must be `command`; returns what it carried."""
         asked = self.request()
-        assert asked["method"] == "host/command" and asked["params"]["command"] == command, asked
+        assert asked["method"] == command, asked
         self.line({"id": asked["id"], **reply})
-        (value,) = (v for k, v in asked["params"].items() if k != "command")
+        (value,) = asked["params"].values()
         return value
 
     def ready(self):
@@ -283,10 +283,10 @@ class Publishing(Host):
     def test_three_steps_over_the_wire(self):
         with Client(self.root) as c:
             old, before = git(self.root, "rev-parse", "HEAD").strip(), files(self.root)
-            opened = c.begin()
+            opened = c.begin(watch=["core/"])
             self.assertEqual((opened["old"], opened["ref"], opened["version"]), (old, "refs/heads/main", 1))
             text = (self.root / "core/c.md").read_text()
-            self.assertEqual(opened["core"], [{"path": "core/c.md", "sha256": sha(self.root, "core/c"), "content": text}])
+            self.assertEqual(opened["watched"], [{"path": "core/c.md", "sha256": sha(self.root, "core/c"), "content": text}])
             wrote = c.step("okfy_write", concept_id="core/c", expect_sha256=sha(self.root, "core/c"),
                            content="Core. See [a](/notes/a.md).", evidence={"kind": "agent-inference"})
             self.assertEqual((wrote["effect"], wrote["persisted"], wrote["channel"], wrote["step"]),
@@ -312,7 +312,7 @@ class Publishing(Host):
             call = c.publish()
             attempt, ready = c.ready()
             self.assertEqual((ready["plan_id"], ready["old"], ready["steps"]), (c.plan, old, c.steps))
-            self.assertEqual(ready["core"], {"core/c.md": moved["core"][0]["sha256"]})
+            self.assertEqual(ready["watched"], {"core/c.md": moved["watched"][0]["sha256"]})
             intent = c.answer("okfy/publication-record", STORED)
             self.assertEqual((intent["attempt"], intent["operation_id"], intent["phase"], intent["new"], intent["request"]),
                              (attempt, c.plan, "intent", ready["new"], ready["request"]))
@@ -321,7 +321,7 @@ class Publishing(Host):
             out = c.result(call)
             self.assertEqual((out["effect"], out["outcome"], out["recorded"], out["steps"], out["commit"]),
                              ("committed", "published", True, 3, ready["new"]))
-            self.assertEqual({page["path"]: sha(self.root, page["path"][:-3]) for page in moved["core"]}, ready["core"])
+            self.assertEqual({page["path"]: sha(self.root, page["path"][:-3]) for page in moved["watched"]}, ready["watched"])
             self.assertEqual(git(self.root, "rev-list", "--count", f"{old}..HEAD").strip(), "1")
             self.assertEqual(c.call("okfy_publication_status", intent=intent)["settlement"], "settled")
             self.assertEqual(list(self.scratch.iterdir()), [])
@@ -339,7 +339,7 @@ class Publishing(Host):
             self.staged(c)
             before, call = refs(self.root), c.publish()
             asked = c.request()
-            self.assertEqual(asked["params"]["command"], "okfy/publication-ready")
+            self.assertEqual(asked["method"], "okfy/publication-ready")
             # The writer lock is held already, and still when the intent is stored.
             writer = subprocess.Popen([sys.executable, "-c", (
                 "import sys; from okfy import proposals; from okfy.bundle import Bundle; "

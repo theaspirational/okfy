@@ -93,6 +93,11 @@ CODES: dict[str, dict] = {
         "summary": "memory mutation failed; the before-images were restored at unchanged HEAD",
         "way_out": "inspect the bundle repository before retrying",
     },
+    "E_MEMORY_UNCERTAIN": {
+        "kind": "error",
+        "summary": "memory persistence, rollback or the committed receipt could not be confirmed",
+        "way_out": "stop writes and inspect the worktree, index, ledger and commit history before retry",
+    },
     "E_LEDGER_SALVAGE": {
         "kind": "error",
         "summary": "the end of meta/memory.jsonl was not moved into log.md; neither file was changed",
@@ -132,11 +137,6 @@ CODES: dict[str, dict] = {
         "kind": "error",
         "summary": "a step of a memory plan did not finish in its private clone, or the plan's commit could not be made; the live bundle is unchanged",
         "way_out": "discard the plan, inspect what the message names, then stage it again",
-    },
-    "E_MEMORY_UNCERTAIN": {
-        "kind": "error",
-        "summary": "memory persistence, rollback or the committed receipt could not be confirmed",
-        "way_out": "stop writes and inspect the worktree, index, ledger and commit history before retry",
     },
     "E_DIRECT_POLICY": {
         "kind": "error",
@@ -928,7 +928,7 @@ CODES: dict[str, dict] = {
         "summary": "`okfy_query` was given a prefix that is not a folder of "
                    "concept IDs (empty, or with an empty, `.` or `..` segment)",
         "way_out": "pass the start of the IDs, e.g. notes/ or "
-                  "notes/timeline/, or leave prefix out to search everything",
+                  "notes/2026/, or leave prefix out to search everything",
     },
     "E_QUERY_COMMIT": {
         "kind": "error",

@@ -741,4 +741,427 @@ emb_unverifiable "$WORK/emb-missing.json" drafts/segment-01/gamma-c \
   || fail "NEG embed: release-check passed the dissent check with a draft no commit holds"
 echo "SMOKE NEG embed: PASS"
 
+step "NEG runs (vsov/okfy#15): each consolidation run's drafts are read where that run deleted them"
+echo "SMOKE NEG runs: merge-audit must read a group two runs fed, each draft at its own run; release-check must not refuse it"
+# Every draft was read at one commit, the parent of the newest deletion of
+# drafts/, so only the last run's drafts could be read. A merge group that an
+# update grew holds drafts of both runs: merge-audit called it unverifiable and
+# release-check refused it with E_REL_DISSENT_UNVERIFIABLE. A draft id is not
+# unique across runs, so the newest deletion of each path is not the answer
+# either: here a side branch extracts and deletes update-01/x with other content,
+# no row maps it, and its deletion is the newest of that path. run-2 maps x and
+# y, and only its own consolidation deleted both. run-1 deletes its two drafts in
+# separate commits, so no one commit deleted all of them and each is read at its
+# own path's deletion.
+RCORP="$WORK/neg-runs/corpus"
+RB="$WORK/neg-runs/kb"
+mkdir -p "$RCORP" || fail "NEG runs setup: mkdir"
+printf '# A\n\nOne.\n' > "$RCORP/a.md"
+printf '# B\n\nTwo.\n' > "$RCORP/b.md"
+{ git -C "$RCORP" init -q && git -C "$RCORP" add . && git -C "$RCORP" commit -qm "corpus"; } \
+  >/dev/null 2>&1 || fail "NEG runs setup: could not commit the corpus"
+okfy init "$RB" --corpus "$RCORP" --language en >/dev/null 2>"$WORK/runs-init.err" \
+  || { cat "$WORK/runs-init.err"; fail "NEG runs setup: okfy init"; }
+grep -q 'dissent: required' "$RB/meta/purpose.md" \
+  || fail "NEG runs setup: okfy init no longer requires dissent, so release-check would skip the check"
+runs_draft() {   # $1 = draft id, $2 = source, $3 = body
+  mkdir -p "$RB/$(dirname "$1")"
+  printf -- '---\ntype: GlossaryTerm\ntitle: X\nsources: [%s]\n---\n\n%s\n' "$2" "$3" > "$RB/$1.md"
+}
+runs_commit() {   # $1 = message; prints the new commit
+  { git -C "$RB" add -A && git -C "$RB" commit -qm "$1"; } >/dev/null 2>&1 \
+    || fail "NEG runs setup: could not commit '$1'"
+  git -C "$RB" rev-parse HEAD
+}
+runs_ledger() {   # $1 = run id, $2 = outputs, $3 = merge map
+  okfy ledger add "$RB" --run "$1" --segment consolidation --inputs a.md \
+    --prompt-version consolidate@1 --outputs "$2" --validation ok \
+    --merge-map "$3" >/dev/null 2>"$WORK/runs-ledger.err" \
+    || { cat "$WORK/runs-ledger.err"; fail "NEG runs setup: okfy ledger add ($1)"; }
+}
+# run-1: two drafts, consolidated into glossary/x in two deleting commits
+runs_draft drafts/segment-01/x a.md "Run one, segment one."
+runs_draft drafts/segment-02/x a.md "Run one, segment two."
+R1_EXTRACT="$(runs_commit "extract: run-1")"
+rm "$RB/drafts/segment-02/x.md"
+R1_DROP="$(runs_commit "consolidate: run-1, drop a duplicate draft")"
+mkdir -p "$RB/glossary"
+printf -- '---\ntype: GlossaryTerm\ntitle: X\nsources: [a.md]\n---\n\nX.\n' > "$RB/glossary/x.md"
+rm -rf "$RB/drafts"
+runs_commit "consolidate: run-1" >/dev/null
+runs_ledger run-1 glossary/x "drafts/segment-01/x=glossary/x,drafts/segment-02/x=glossary/x"
+SIDE_BASE="$(git -C "$RB" rev-parse HEAD)"
+# run-2: an update; x grows the glossary/x group, y becomes its own concept
+runs_draft drafts/update-01/x b.md "Run two."
+runs_draft drafts/update-01/y b.md "Run two, y."
+R2_EXTRACT="$(runs_commit "extract: run-2")"
+printf -- '---\ntype: GlossaryTerm\ntitle: X\nsources: [a.md, b.md]\n---\n\nX.\n' > "$RB/glossary/x.md"
+printf -- '---\ntype: GlossaryTerm\ntitle: Y\nsources: [b.md]\n---\n\nY.\n' > "$RB/glossary/y.md"
+rm -rf "$RB/drafts"
+runs_commit "consolidate: run-2" >/dev/null
+runs_ledger run-2 glossary/x,glossary/y "drafts/update-01/x=glossary/x,drafts/update-01/y=glossary/y"
+# a side branch cut before run-2 reuses update-01/x; it is committed later than
+# run-2 and merged, so --date-order lists its deletion first
+MAIN="$(git -C "$RB" symbolic-ref --short HEAD)"
+git -C "$RB" switch -qc side "$SIDE_BASE" >/dev/null 2>&1 || fail "NEG runs setup: git switch -c side"
+SIDE_DATE="@$(( $(date +%s) + 3600 )) +0000"
+export GIT_AUTHOR_DATE="$SIDE_DATE" GIT_COMMITTER_DATE="$SIDE_DATE"
+runs_draft drafts/update-01/x a.md "The side branch."
+SIDE_EXTRACT="$(runs_commit "extract: side")"
+rm -rf "$RB/drafts"
+runs_commit "consolidate: side" >/dev/null
+git -C "$RB" switch -q "$MAIN" >/dev/null 2>&1 || fail "NEG runs setup: git switch $MAIN"
+git -C "$RB" merge -q --no-ff -m "merge side" side >/dev/null 2>&1 \
+  || fail "NEG runs setup: could not merge the side branch"
+unset GIT_AUTHOR_DATE GIT_COMMITTER_DATE
+NEWEST_X="$(git -C "$RB" log -n 1 --format=%H --full-history --date-order --diff-filter=D \
+              -- drafts/update-01/x.md)"
+[ -n "$NEWEST_X" ] && [ "$(git -C "$RB" rev-parse "$NEWEST_X^")" = "$SIDE_EXTRACT" ] \
+  || fail "NEG runs setup: the newest deletion of update-01/x is not the side branch's"
+okfy merge-audit "$RB" --json > "$WORK/runs-audit.json" 2>"$WORK/runs-audit.err" \
+  || { cat "$WORK/runs-audit.err"; fail "NEG runs setup: okfy merge-audit exited non-zero"; }
+python - "$WORK/runs-audit.json" "$R1_EXTRACT" "$R1_DROP" "$R2_EXTRACT" <<'PY' \
+  || fail "NEG runs: merge-audit did not read each draft where its own consolidation run deleted it"
+import json, sys
+d = json.load(open(sys.argv[1]))
+r1_extract, r1_drop, r2_extract = sys.argv[2:5]
+assert d["recovery"] == "git" and d["groups_total"] == 1, d
+assert d["unverifiable"] == [], d["unverifiable"]
+assert d["refs"] == {"drafts/segment-01/x": r1_drop,
+                     "drafts/segment-02/x": r1_extract,
+                     "drafts/update-01/x": r2_extract}, d["refs"]
+assert d["ref"] is None, d["ref"]
+PY
+set +e
+okfy release-check "$RB" > "$WORK/runs-release.json" 2>"$WORK/runs-release.err"
+set -e
+python -c 'import json, sys; json.load(open(sys.argv[1]))' "$WORK/runs-release.json" 2>/dev/null \
+  || { cat "$WORK/runs-release.json" "$WORK/runs-release.err"; fail "NEG runs setup: release-check printed no JSON report"; }
+grep -q 'E_REL_DISSENT_UNADJUDICATED' "$WORK/runs-release.json" \
+  && ! grep -q 'E_REL_DISSENT_UNVERIFIABLE' "$WORK/runs-release.json" \
+  || { cat "$WORK/runs-release.json"; fail "NEG runs: release-check refused a merge group that two consolidation runs fed"; }
+echo "SMOKE NEG runs: PASS"
+
+step "NEG yaml: a page whose frontmatter YAML cannot construct is named, not fatal"
+YB="$WORK/yaml-okf"
+okfy init "$YB" --corpus "$CORPUS" --language en >/dev/null || fail "NEG yaml setup: okfy init"
+mkdir -p "$YB/glossary"
+printf -- '---\ntype: GlossaryTerm\ntitle: 2026-99-99\n---\n\nNo such day.\n' > "$YB/glossary/no-such-day.md"
+printf -- '---\ntype: GlossaryTerm\n? [a, b]\n: 1\n---\n\nA list as a key.\n' > "$YB/glossary/list-as-key.md"
+set +e
+okfy validate "$YB" > "$WORK/yaml.json" 2>"$WORK/yaml.err"
+set -e
+python - "$WORK/yaml.json" <<'PY' || { cat "$WORK/yaml.err"; fail "NEG yaml: okfy validate did not report both pages"; }
+import json, sys
+found = [f for f in json.load(open(sys.argv[1]))["findings"] if "invalid YAML" in f["message"]]
+assert len(found) == 2 and "no-such-day" in str(found) and "list-as-key" in str(found), found
+PY
+echo "SMOKE NEG yaml: PASS"
+
+step "okfy_overview(listing=true): a concept nobody has packaged yet is listed"
+printf -- '---\ntype: GlossaryTerm\ntitle: Vega\ndescription: Sensitivity to volatility.\naliases: [vega]\n---\n\nVega.\n' \
+  > "$BUNDLE/glossary/vega.md"
+printf -- '---\ntype: GlossaryTerm\ntitle: 7\n---\n\nA number for a title.\n' > "$BUNDLE/glossary/not-listable.md"
+python - "$BUNDLE" <<'PY' || fail "the live listing did not say what is on disk"
+import sys
+from okfy_mcp.handlers import h_overview, h_show
+from okfy_mcp.resolve import Target
+t = Target(sys.argv[1])
+assert "glossary/vega" not in h_overview(t)["index"]
+live = h_overview(t, listing=True, max_items=1000)
+by_id = {c["id"]: c for c in live["concepts"]}
+assert by_id["glossary/vega"]["sha256"] == h_show(t, concept_id="glossary/vega")["sha256"], live
+# A page it cannot list is named, so a short listing is never taken for a whole one.
+assert live["unreadable"] == ["glossary/not-listable"] and live["total"] == len(by_id), live
+page = h_overview(t, listing=True, max_items=1)
+assert page["next_offset"] == 1 and page["listing_sha256"] == live["listing_sha256"], page
+PY
+rm "$BUNDLE/glossary/vega.md" "$BUNDLE/glossary/not-listable.md"
+
+step "okfy_diff, okfy_history, okfy_changes: what a refused or resumed agent reads"
+# The direct-write step above wrote glossary/gamma twice. An agent that still
+# holds the first of the two asks with nothing but the sha256 it was given.
+python - "$BUNDLE" "$WORK/write.json" <<'PY' || fail "the history tools did not say what changed and who changed it"
+import json, sys
+from okfy_mcp import handlers as h
+from okfy_mcp.resolve import Target
+t, first = Target(sys.argv[1]), json.load(open(sys.argv[2]))["sha256"]
+refused = h.h_write(t, "glossary/gamma", "codex/1.0", first, patch=[{"old": "a", "new": "b"}])
+assert refused["error"] == "E_WRITE_BASE_MOVED" and refused["changed_by"] == "claude-code/1.0", refused
+diff = h.h_diff(t, "glossary/gamma", first)
+assert diff["sha256"] == refused["current_sha256"] and "+The second derivative" in diff["diff"], diff
+assert h.h_diff(t, "glossary/gamma", "0" * 64)["error"] == "E_DIFF_BASE_UNKNOWN"
+rows = h.h_history(t, "glossary/gamma")
+assert rows["count"] >= 2 and rows["events"][0]["origin"] == "agent-direct", rows
+window = h.h_changes(t, limit=1)
+assert len(window["events"]) == 1 < window["count"], window
+assert all(r["at"] >= window["next_since"] for r in h.h_changes(t, since=window["next_since"])["events"])
+PY
+
+step "NEG torn row: an owner decision never ends a torn ledger row with its own"
+TB="$WORK/torn-okf"
+okfy init "$TB" --corpus "$CORPUS" --language en >/dev/null || fail "NEG torn row setup: okfy init"
+mkdir -p "$TB/glossary"
+printf -- '---\ntype: GlossaryTerm\ntitle: Gamma\ndescription: Rate.\n---\n\nFirst.\n' > "$TB/glossary/gamma.md"
+sed 's/First/Second/' "$TB/glossary/gamma.md" > "$WORK/torn-new.md"
+okfy refine "$TB" glossary/gamma --from "$WORK/torn-new.md" >/dev/null || fail "NEG torn row setup: okfy refine"
+printf '{"event": "propo' >> "$TB/meta/memory.jsonl"
+cp "$TB/meta/memory.jsonl" "$WORK/torn-before.jsonl"
+sed 's/First/Third/' "$TB/glossary/gamma.md" | sed 's/Second/Third/' > "$WORK/torn-new.md"
+set +e
+okfy refine "$TB" glossary/gamma --from "$WORK/torn-new.md" >/dev/null 2>"$WORK/torn.err"
+TRC=$?
+set -e
+[ "$TRC" -ne 0 ] && grep -q 'E_MEMORY_LINE' "$WORK/torn.err" \
+  || { cat "$WORK/torn.err"; fail "NEG torn row: okfy refine committed a torn ledger row"; }
+cmp -s "$TB/meta/memory.jsonl" "$WORK/torn-before.jsonl" && grep -q 'Second' "$TB/glossary/gamma.md" \
+  || fail "NEG torn row: the refused refine changed something"
+echo "SMOKE NEG torn row: PASS"
+
+step "path lane: direct.prefixes opens folders, a UUID answers a lost reply"
+PL="$WORK/paths-okf"
+okfy init "$PL" --corpus "$CORPUS" --language en >/dev/null || fail "path lane setup: okfy init"
+python - "$PL" <<'PY' || fail "path lane setup: purpose"
+import sys
+from pathlib import Path
+from okfy import frontmatter
+from okfy.bundle import Bundle
+p = Path(sys.argv[1]) / "meta/purpose.md"
+meta, body = frontmatter.parse(p.read_text())
+meta["direct"] = {"prefixes": ["notes/"], "proposal_only": ["charter"]}
+p.write_text(frontmatter.serialize(meta, body))
+(p.parent.parent / "charter.md").write_text(
+    "---\ntype: Memory\ntitle: Charter\ndescription: What the owner decides.\n---\n\nOwner text.\n")
+from okfy.gitenv import run_git
+run_git(p.parent.parent, "add", "-A", check=True)
+run_git(p.parent.parent, "commit", "-qm", "open notes/", check=True)
+PY
+python - "$PL" <<'PY' || fail "path lane: a write landed where it should not, or did not where it should"
+import sys, uuid
+from okfy_mcp import handlers as h
+from okfy_mcp.resolve import Target
+t, op = Target(sys.argv[1]), str(uuid.uuid4())
+args = dict(actor="codex/1.0", expect_sha256="absent", content="Grain sizes differ.", operation_id=op)
+first = h.h_write(t, "notes/field/sizes", **args)
+assert first["effect"] == "committed" and first["channel"] == "direct", first
+assert h.h_write(t, "notes/field/sizes", **args) == {**first, "replayed": True}
+assert h.h_write(t, "charter", "codex/1.0", h.h_show(t, "charter")["sha256"],
+                 patch=[{"old": "Owner", "new": "Agent"}])["channel"] == "proposal"
+PY
+python - "$PL" <<'PY' || fail "NEG path lane: an id outside the listed folders was written"
+import sys
+from okfy_mcp import handlers as h
+from okfy_mcp.resolve import Target
+try:
+    out = h.h_write(Target(sys.argv[1]), "elsewhere/x", "codex/1.0", "absent", content="No.")
+except ValueError as e:
+    out = {"error": str(e)}
+assert "error" in out, out
+PY
+echo "SMOKE NEG path lane: PASS"
+
+step "okfy_reorganize: a page moves with its links, or goes with its replacement named"
+python - "$PL" <<'PY' || fail "okfy_reorganize broke a link, or deleted a page something still links to"
+import json, subprocess, sys, asyncio, uuid
+from pathlib import Path
+from okfy_mcp.server import build_server
+root = Path(sys.argv[1])
+s = build_server(root)
+def call(name, **args):
+    return json.loads(asyncio.run(s.call_tool(name, {"actor": "codex/1.0", "operation_id": str(uuid.uuid4()), **args}))[0].text)
+def sha(cid):
+    return json.loads(asyncio.run(s.call_tool("okfy_show", {"concept_id": cid}))[0].text)["sha256"]
+sizes, sizes2, trip = "notes/field/sizes", "notes/sizes", "notes/trip"
+assert call("okfy_write", concept_id=trip, expect_sha256="absent",
+            content=f"See [sizes](/{sizes}.md).")["effect"] == "committed"
+moved = call("okfy_reorganize", action="move", source=sizes, destination=sizes2,
+             bases={sizes: sha(sizes), sizes2: "absent", trip: sha(trip)})
+assert moved["effect"] == "committed", moved
+assert f"(/{sizes2}.md)" in (root / f"{trip}.md").read_text() and not (root / f"{sizes}.md").exists()
+gone = call("okfy_reorganize", action="delete", source=sizes2, bases={sizes2: sha(sizes2)})
+assert gone["effect"] == "refused" and "links to" in gone["message"], gone
+PY
+echo "SMOKE NEG reorganize: PASS"
+
+step "okfy_write label and span: the commit says why, and carries nothing else"
+python - "$PL" <<'PY' || fail "label: the subject or the trailer is not what the caller gave"
+import sys
+from okfy import proposals
+from okfy.bundle import Bundle
+from okfy.gitenv import run_git
+b = Bundle(sys.argv[1])
+def write(cid, **given):
+    return proposals.write_direct(b, cid, actor="importer/1", expect_sha256="absent", text="Text.", **given)
+out = write("notes/imported", label="import #3", span=[980, 1199])
+shown = run_git(b.root, "show", "-s", "--format=%s|%(trailers:key=Okfy-Span,valueonly)",
+                out["commit"], check=True, capture_output=True, text=True).stdout.strip()
+assert shown == "memory(import #3): write: notes/imported|980-1199", shown
+try:
+    write("notes/forged", label="nightly\n\nOkfy-Actor: human:owner")
+except ValueError as e:
+    assert "E_MEMORY_OPERATION" in str(e), e
+else:
+    sys.exit("a label with a trailer of its own was written")
+PY
+echo "SMOKE NEG label: PASS"
+
+step "a plan of two writes is one commit, or nothing"
+SCRATCH="$WORK/plans"
+mkdir -m 700 "$SCRATCH"
+python - "$PL" "$SCRATCH" <<'PY' || fail "a plan was not published whole, or a refused one left something behind"
+import os, sys, uuid
+from okfy.bundle import Bundle
+from okfy.gitenv import run_git
+from okfy.plan import Plan
+b, scratch = Bundle(sys.argv[1]), sys.argv[2]
+class Host:
+    def __init__(self, stores): self.stores, self.kept = stores, []
+    def ready(self, announcement): return str(uuid.uuid4())
+    def record(self, intent):
+        if not self.stores: raise OSError("disk full")
+        self.kept.append(intent)
+def git(*args): return run_git(b.root, *args, check=True, capture_output=True, text=True).stdout.strip()
+def publish(host, *ids):
+    plan, begun = Plan.begin(b, scratch, str(uuid.uuid4()), actor="importer/1", label="import #4")
+    assert plan is not None, begun
+    steps = [str(uuid.uuid4()) for _ in ids]
+    for cid, step in zip(ids, steps):
+        out = plan.write(None, cid, actor="importer/1", expect_sha256="absent", text=f"Text of {cid}.", operation_id=step)
+        assert out["effect"] == "staged" and not (b.root / f"{cid}.md").exists(), out
+    return plan.publish(steps, host)
+before = git("rev-parse", "HEAD")
+# NEG: a host that cannot store the intent. No ref, page, index entry or clone is left.
+out = publish(Host(False), "notes/one", "notes/two")
+assert out["error"] == "E_PUBLICATION_INTENT" and git("rev-parse", "HEAD") == before, out
+assert not git("status", "--porcelain", "notes") and not os.listdir(scratch)
+host = Host(True)
+out = publish(host, "notes/one", "notes/two")
+assert out["effect"] == "committed" and host.kept[-1]["outcome"] == "published", out
+assert git("rev-parse", "HEAD^") == before and git("log", "-1", "--format=%s").startswith("memory(import #4): ")
+assert (b.root / "notes/one.md").is_file() and (b.root / "notes/two.md").is_file()
+assert not git("status", "--porcelain", "notes", "log.md") and not os.listdir(scratch)
+PY
+echo "SMOKE NEG plan: PASS"
+step "okfy_query over dated concepts: a period window, a type left out, page facts on every hit"
+mkdir -p "$BUNDLE/meetings"
+printf -- '---\ntype: Meeting\ntitle: Theta call\nperiod_start: 2026-01-31T23:30:00-02:00\nverified_at: 2026-02-03\n---\n\nTheta.\n' \
+  > "$BUNDLE/meetings/late.md"
+printf -- '---\ntype: Meeting\ntitle: Theta plan\nperiod_start: 2026-01-15\nperiod_end: 2026-01-16\n---\n\nTheta.\n' \
+  > "$BUNDLE/meetings/early.md"
+python - "$BUNDLE" <<'PY' || fail "dated concepts were not filtered, sorted or described"
+import sys
+from pathlib import Path
+from okfy_mcp.handlers import h_query
+from okfy_mcp.resolve import Target
+t = Target(sys.argv[1])
+ids = lambda **kw: [h["id"] for h in h_query(t, "theta", **kw)["results"]]
+assert ids(sort="period_desc") == ["meetings/late", "meetings/early"]
+# 23:30 in UTC-2 is the next day in UTC; the window is read in UTC.
+assert ids(period_from="2026-02-01") == ["meetings/late"] and ids(period_to="2026-01-31") == ["meetings/early"]
+assert ids(exclude_type=["Meeting"]) == []
+hit = h_query(t, "theta", period_from="2026-02-01")["results"][0]
+assert hit["bytes"] == Path(sys.argv[1], "meetings/late.md").stat().st_size, hit
+assert hit["verified_at"] == "2026-02-03T00:00:00Z", hit
+PY
+rm -r "$BUNDLE/meetings"
+
+step "okfy_query prefix and commit: one folder, or the pages of one commit"
+NR="$WORK/scope-okf"
+mkdir -p "$NR/meta" "$NR/notes" "$NR/glossary"
+printf -- '---\ntype: Purpose\ntitle: Scope\ndescription: d\n---\n\nScope.\n' > "$NR/meta/purpose.md"
+printf -- '---\ntype: Note\ntitle: Desk\ndescription: d\n---\n\nGamma was high.\n' > "$NR/notes/desk.md"
+printf -- '---\ntype: Term\ntitle: Gamma\ndescription: d\n---\n\nGamma.\n' > "$NR/glossary/gamma.md"
+git -C "$NR" init -q && git -C "$NR" add -A && git -C "$NR" commit -qm one
+SHA="$(git -C "$NR" rev-parse HEAD)"
+printf -- '---\ntype: Note\ntitle: Desk\ndescription: d\n---\n\nQuiet day.\n' > "$NR/notes/desk.md"
+printf 'gamma, and no frontmatter\n' > "$NR/notes/bare.md"
+python - "$NR" "$SHA" <<'PY' || fail "prefix or commit searched something else"
+import sys
+from okfy_mcp import handlers as h
+from okfy_mcp.resolve import Target
+t, sha = Target(sys.argv[1]), sys.argv[2]
+def ids(**kw):
+    return sorted(hit["id"] for hit in h.h_query(t, "gamma", **kw)["results"])
+# A page that does not parse is found by its text and fails nothing.
+assert ids() == ["glossary/gamma", "notes/bare"], ids()
+assert ids(prefix="notes/") == ["notes/bare"]
+assert ids(exclude_prefix="notes/") == ["glossary/gamma"]
+assert ids(commit=sha) == ["glossary/gamma", "notes/desk"]
+assert "high" in h.h_show(t, "notes/desk", commit=sha)["content"]
+# NEG: a branch name, or a commit that is not there, is an error and never a shorter answer.
+for bad in ("HEAD", "f" * 40):
+    out = h.safe_call(h.h_query, t, "gamma", commit=bad)
+    assert out["error"] == "E_QUERY_COMMIT" and "results" not in out, out
+PY
+echo "SMOKE NEG query commit: PASS"
+
+step "Ukrainian word forms: a search finds the word in another case"
+printf -- "---\ntype: Note\ntitle: d\ndescription: d\n---\n\nЦіна запису, пам’яті й стола.\n" > "$NR/notes/forms.md"
+python - "$NR" <<'PY' || fail "a Ukrainian form was missed, or another word was taken for one"
+import sys
+from okfy.bundle import Bundle
+from okfy.query import query
+def found(text):
+    return [h["id"] for h in query(Bundle(sys.argv[1]), text)["results"]]
+for asked in ("ціною", "записами", "пам'ять", "стіл"):
+    assert found(asked) == ["notes/forms"], asked
+# NEG: words that only look alike.
+for asked in ("цінність", "підпис", "столиця"):
+    assert found(asked) == [], asked
+PY
+echo "SMOKE NEG word forms: PASS"
+
+step "okfy_query whole_words: a version, an id and a path are one word"
+printf -- '---\ntype: Note\ntitle: d\ndescription: d\n---\n\nShipped v0.32.0-rc.4 for TASK-123, see site/docs/setup.md.\n' > "$NR/notes/release.md"
+printf -- '---\ntype: Note\ntitle: d\ndescription: d\n---\n\nThe rc 4 and rc.40, task 123, docs setup.\n' > "$NR/notes/pieces.md"
+python - "$NR" <<'PY' || fail "whole_words matched the pieces of a word, or missed the word"
+import sys
+from okfy.bundle import Bundle
+from okfy.query import query
+def found(text, **kw):
+    return sorted(h["id"] for h in query(Bundle(sys.argv[1]), text, **kw)["results"])
+for asked in ("rc.4", "TASK-123", "docs/setup.md"):
+    assert found(asked, whole_words=True) == ["notes/release"], asked
+    assert "notes/pieces" in found(asked), asked      # without the flag, by its pieces as before
+assert found("rc.7", whole_words=True) == []          # NEG
+PY
+echo "SMOKE NEG whole words: PASS"
+
+step "okfy_query excerpt_tokens: the text around the match, within its budget"
+python - "$NR" <<'PY' || fail "the excerpt missed the match, ran over its budget or showed a field"
+import sys
+from pathlib import Path
+from okfy.bundle import Bundle
+from okfy.query import query
+root = Path(sys.argv[1])
+(root / "notes/long.md").write_text("---\ntype: Note\ntitle: d\ndescription: d\nowner: vanna\n---\n\n"
+                                    + "word " * 300 + "The vanna exposure. " + "word " * 300)
+hit, = query(Bundle(root), "vanna", excerpt_tokens=12)["results"]
+assert "The vanna exposure." in hit["excerpt"] and len(hit["excerpt"]) <= 48, hit
+assert hit["excerpt"].startswith("… ") and hit["excerpt"].endswith(" …") and "owner" not in hit["excerpt"], hit
+assert "excerpt" not in query(Bundle(root), "vanna")["results"][0]
+PY
+step "migrate seed-uid: two bundles made from one seed commit are two bundles"
+SEED="$WORK/seed-okf"
+okfy init "$SEED" --corpus "$CORPUS" --language en >/dev/null || fail "seed-uid setup: okfy init"
+sed '/^bundle_uid:/d' "$SEED/meta/purpose.md" > "$WORK/seed-purpose.md"
+mv "$WORK/seed-purpose.md" "$SEED/meta/purpose.md"
+git -C "$SEED" commit -qam "seed without a uid" --no-verify || fail "seed-uid setup: could not commit the seed"
+git clone -q "$SEED" "$WORK/seed-a" && git clone -q "$SEED" "$WORK/seed-b" || fail "seed-uid setup: git clone"
+okfy migrate seed-uid "$WORK/seed-a" > "$WORK/uid-a.json" || fail "okfy migrate seed-uid"
+okfy migrate seed-uid "$WORK/seed-b" > "$WORK/uid-b.json" || fail "okfy migrate seed-uid (second)"
+python - "$WORK/uid-a.json" "$WORK/uid-b.json" <<'PY' || fail "two bundles from one seed got one uid"
+import json, sys
+a, b = (json.load(open(p)) for p in sys.argv[1:])
+assert a["bundle_uid"] != b["bundle_uid"] and a["commit"] and b["commit"], (a, b)
+PY
+[ "$(git -C "$WORK/seed-a" show --name-only --format= HEAD)" = "meta/purpose.md" ] \
+  || fail "migrate seed-uid committed more than meta/purpose.md"
+set +e
+okfy migrate seed-uid "$WORK/seed-a" >/dev/null 2>"$WORK/uid-again.err"
+URC=$?
+set -e
+[ "$URC" -eq 2 ] && grep -q 'E_SEED_UID_PRESENT' "$WORK/uid-again.err" \
+  || { cat "$WORK/uid-again.err"; fail "migrate seed-uid did not refuse a bundle that has a uid"; }
+
 printf '\nSMOKE OK\n'

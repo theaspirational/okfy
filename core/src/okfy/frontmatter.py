@@ -54,7 +54,7 @@ for _loader in (_Loader, _FastLoader):
 
 
 def parse(text: str, fast: bool = False) -> tuple[dict, str]:
-    """Parse metadata; malformed YAML (including typed scalars) raises FrontmatterError.
+    """Parse metadata; malformed YAML (typed scalars included) raises FrontmatterError.
 
     `fast` is for a search, which parses every page and refuses none: `validate` and
     every writer keep the one parser whose verdicts and messages they always had.

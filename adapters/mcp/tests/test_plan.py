@@ -141,7 +141,8 @@ class Case(unittest.TestCase):
         return self.ledger.read_bytes()[len(before):]
 
     def begin(self, plan_id=None, **more):
-        plan, answer = Plan.begin(self.bundle, self.scratch, plan_id or ident(), actor=ACTOR, **more)
+        plan, answer = Plan.begin(self.bundle, self.scratch, plan_id or ident(), actor=ACTOR,
+                                  **{"watch": ["core/"], **more})
         self.assertIsNotNone(plan, answer)
         self.addCleanup(plan.close)
         return plan
@@ -202,9 +203,9 @@ class Publishing(Case):
         staged, old, queue = self.git("ls-files", "-s", "charter.md"), self.head(), list(
             (self.root / "proposals").iterdir())
         before = self.state()
-        origin = {"kind": "memory-review", "trigger": "gap", "gap": 3, "seq": [4, 9]}
-        plan = self.begin(write_origin=origin)
-        first = self.write(plan, W, "Fictional.\n\nSee [one](a.md).", write_origin=origin)
+        labels = {"label": "import #3", "span": [4, 9]}
+        plan = self.begin(**labels)
+        first = self.write(plan, W, "Fictional.\n\nSee [one](a.md).", **labels)
         self.assertEqual((first["effect"], first["step"], first["id"], first["action"]), ("staged", 1, W, "create"))
         moved = self.reorganize(plan, "move", A, "notes/moved", also=(B, W))
         self.assertEqual((moved["effect"], moved["step"], moved["versions"][A]), ("staged", 2, "absent"))
@@ -220,8 +221,8 @@ class Publishing(Case):
         self.assertEqual(self.git("show", "-s", "--format=%P").decode().strip(), old)
         message = self.git("show", "-s", "--format=%B").decode()
         self.assertEqual(message.count("Okfy-Operation:"), 1)
-        self.assertIn(f"\nOkfy-Operation: {plan.id}\nOkfy-Review-Seq: 4-9\nOkfy-Actor: {ACTOR}\n", message)
-        self.assertTrue(message.startswith("memory(gap #3): write: notes/w; move: "), message)
+        self.assertIn(f"\nOkfy-Operation: {plan.id}\nOkfy-Span: 4-9\nOkfy-Actor: {ACTOR}\n", message)
+        self.assertTrue(message.startswith("memory(import #3): write: notes/w; move: "), message)
         self.assertEqual(self.git("show", "-s", "--format=%an %ae").decode().strip(), "fixture/1 fixture-1@okfy.invalid")
         rows = self.rows()
         self.assertEqual({row["receipt"]["id"] for row in rows}, {plan.id})
@@ -240,7 +241,7 @@ class Publishing(Case):
         ready, = host.asked
         self.assertEqual(ready, {"version": 1, "plan_id": plan.id, "ref": "refs/heads/main", "old": old,
                                  "new": out["commit"], "request": request, "steps": steps,
-                                 "core": {f"{C}.md": self.sha(C)}})
+                                 "watched": {f"{C}.md": self.sha(C)}})
         self.assertEqual((host.intents[0]["request"], host.intents[0]["attempt"], out["bases"]),
                          (request, host.attempt, bases))
         self.assertEqual([i["phase"] for i in host.intents], ["intent", "settled"])
@@ -384,20 +385,24 @@ class Staging(Case):
         self.assertFalse((root / ".git/objects/info/alternates").exists())
         self.assertEqual(plan.workspace.stat().st_mode & 0o777, 0o700)
 
-    def test_core_view_follows_the_steps(self):
+    def test_watched_pages_follow_the_steps(self):
+        for folders in ("core/", ["core"], ["/core/"], ["../core/"], [".git/"], [7]):
+            with self.assertRaisesRegex(ValueError, "watch is a list"):
+                Plan.begin(self.bundle, self.scratch, ident(), actor=ACTOR, watch=folders)
+        self.assertEqual(self.begin(watch=()).watched(), [])
         plan = self.begin()
         text = (self.root / f"{C}.md").read_text()
-        self.assertEqual(plan.core(), [{"path": f"{C}.md", "sha256": self.sha(C), "content": text}])
+        self.assertEqual(plan.watched(), [{"path": f"{C}.md", "sha256": self.sha(C), "content": text}])
         out = self.write(plan, C, "Core, changed.")
         out = self.write(plan, "core/new", "Ünï\u2028code.")
-        self.assertEqual([page["path"] for page in out["core"]], [f"{C}.md", "core/new.md"])
+        self.assertEqual([page["path"] for page in out["watched"]], [f"{C}.md", "core/new.md"])
         self.assertNotIn(str(self.scratch), json.dumps(out))
         host = Host()
         plan.publish(list(plan.steps), host)
-        live = {rel: evolution.digest(data) for rel, data in publication.core_pages(self.bundle).items()}
-        self.assertEqual({page["path"]: page["sha256"] for page in out["core"]}, live)
-        self.assertEqual(host.asked[0]["core"], live)
-        self.assertEqual((self.root / "core/new.md").read_text(), out["core"][1]["content"])
+        live = {rel: evolution.digest(data) for rel, data in publication.pages_in(self.bundle, ["core/"]).items()}
+        self.assertEqual({page["path"]: page["sha256"] for page in out["watched"]}, live)
+        self.assertEqual(host.asked[0]["watched"], live)
+        self.assertEqual((self.root / "core/new.md").read_text(), out["watched"][1]["content"])
 
     def test_steps_are_named_once_and_all(self):
         plan, steps = self.three()
@@ -411,8 +416,8 @@ class Staging(Case):
             with self.assertRaises(ValueError):
                 plan.write(None, B, actor=ACTOR, expect_sha256=self.sha(B, plan.bundle.root), operation_id=operation,
                            text="More.", **more)
-        for more in ({"actor": "other/1"}, {"write_origin": {"kind": "memory-review", "trigger": "manual"}}):
-            with self.assertRaisesRegex(ValueError, "one actor and one write_origin"):
+        for more in ({"actor": "other/1"}, {"label": "nightly"}, {"span": [1, 2]}):
+            with self.assertRaisesRegex(ValueError, "one actor, one label and one span"):
                 plan.write(None, B, **{"actor": ACTOR, **more}, expect_sha256=self.sha(B, plan.bundle.root),
                            operation_id=ident(), text="More.")
         # An ordinary refusal leaves the plan as it was.

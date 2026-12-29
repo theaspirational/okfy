@@ -58,7 +58,7 @@ from okfy.init import init_bundle  # noqa: E402
 
 
 class FileHost:
-    """The Host of docs/evolutionary-memory.md: one JSON file per attempt, durable before return."""
+    """The Host of docs/published-plans.md: one JSON file per attempt, durable before return."""
 
     def __init__(self, base, attempt, mode=""):
         self.attempt, self.scratch, self.mode = attempt, base / "scratch", mode

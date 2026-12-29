@@ -156,12 +156,12 @@ uv tool install ./adapters/mcp                              # installs `okfy-mcp
 okfy-mcp config ~/bundles/<b> --client claude-code          # prints a config snippet
 ```
 
-For an opt-in multi-user memory bundle, see [path-routed memory](docs/evolutionary-memory.md):
+For an opt-in multi-user memory bundle, see [path-routed memory](docs/path-routed-memory.md):
 the owner lists directories for direct edits and structural operations, and exact concepts that require review.
 
 Paste the printed block into your project's `.mcp.json`, restart the client, and
-eight tools appear: `okfy_query` / `okfy_show` / `okfy_links` / `okfy_overview` /
-`okfy_fresh` / `okfy_preedit` (read), `okfy_propose` (writes only to `proposals/`, review gate
+eleven tools appear: `okfy_query` / `okfy_show` / `okfy_links` / `okfy_overview` /
+`okfy_fresh` / `okfy_diff` / `okfy_history` / `okfy_changes` / `okfy_preedit` (read), `okfy_propose` (writes only to `proposals/`, review gate
 intact; `actor` is required, a refusal comes back as `{error, message, way_out}`
 rather than a traceback, and only a response carrying `persisted: true` wrote
 anything) and `okfy_write` (writes a concept against the `sha256` `okfy_show`
@@ -173,14 +173,14 @@ those instead; a workspace refuses both write tools, `E_WRITE_WORKSPACE`).
 default true); `okfy_show` takes a `section` heading and a `max_chars` cap, and
 `okfy_overview` a `max_items` / `max_chars` cap, `shard` to read a generated
 index shard (`index/<dir>.md` of a `--shard-index` bundle) and `offset` to
-continue a cut page from the `next_offset` it returned (a root or shard response also carries `stale` when the generated view no longer matches what `okfy package` recorded) — every capped response
+continue a cut page from the `next_offset` it returned (a root or shard response also carries `stale` when the generated view no longer matches what `okfy package` recorded), or, with `listing=true`, every concept as it is on disk now with the `sha256` `okfy_show` returns — every capped response
 carries a `truncated` marker so an agent bounds its own context. `okfy_fresh` (v0.24)
 re-checks `{id: sha256}` pairs an agent read earlier in the session — no
 re-read — and reports `unchanged` / `changed` / `now-stale` / `unchanged-stale`
 / `deleted` per id, read-only. OKFy prints the snippet but
 never edits your client config. Point `config` at a Workspace path to federate
 several bundles. `okfy-mcp serve <path> --http --token-file <file>` serves the
-same eight tools to many clients at once over streamable HTTP, behind one
+same eleven tools to many clients at once over streamable HTTP, behind one
 bearer token read from a file — no token, no server (`E_MCP_HTTP_TOKEN`); no
 header, `401` (`E_MCP_UNAUTHORIZED`); `--oidc-issuer <url> --oidc-audience <id>`
 (both repeatable) instead takes signed JWTs from OpenID issuers, with the token's

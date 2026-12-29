@@ -1,7 +1,7 @@
 """Retrieval: lexicon-expanded BM25 over the index (ADR-0013). Accepted lexicon
 rows pin their maps_to concepts first (via: lexicon); BM25 over the expanded
 query fills the rest. Stale concepts stay visible but marked — no demotion."""
-from collections.abc import Sequence
+from collections.abc import Container, Sequence
 
 from okfy import frontmatter, lexicon
 from okfy.bm25 import BM25, Term, matched, query_terms, tokenize
@@ -22,7 +22,7 @@ def _hit(c: dict, score: float | None = None) -> dict:
     if c.get("stale"):
         h["stale"] = True
         h["stale_reason"] = c.get("stale_reason", "")
-    for f in ("period_start", "period_end"):   # timeline concepts only
+    for f in ("period_start", "period_end"):   # dated concepts only
         if c.get(f):
             h[f] = c[f]
     return h
@@ -42,7 +42,7 @@ def folder_prefix(value: str | None) -> str:
     folder = value.removesuffix("/")
     if any(part in ("", ".", "..") for part in folder.split("/")):
         raise ValueError(f"{E_PREFIX}: prefix {value!r} is not a folder of concept IDs "
-                         "— pass the start of the IDs, e.g. notes/ or notes/timeline/")
+                         "— pass the start of the IDs, e.g. notes/ or notes/2026/")
     return folder + "/"
 
 
@@ -125,7 +125,7 @@ def filter_pool(idx: dict, type_: str | None = None, tag: str | None = None,
                 period_from: str | None = None,
                 period_to: str | None = None) -> list[dict]:
     """The concepts a query may rank. exclude_type drops one type or several
-    (e.g. "timeline", so dated review entries do not crowd out topic pages).
+    (e.g. "Meeting", so dated entries do not crowd out topic pages).
     period_from / period_to keep only concepts whose period_start..period_end
     overlaps the window; either bound may be left open."""
     skip = _types(exclude_type)
@@ -178,7 +178,7 @@ def _words_of(c: dict) -> set[str]:
 
 
 def search_pool(pool: list[dict], pins: list[str], text: str, n: int,
-                raw: str | None = None, whole_words: bool = False) -> list[dict]:
+                raw: str | None = None, whole_words: bool = False, folders: Container[str] = ()) -> list[dict]:
     """Pinned concepts first (via: lexicon, no score); BM25 over the rest of
     the pool fills the remainder of n. Pins outside the pool are dropped.
     Every hit carries `matched_terms`: the query's terms (stopwords dropped
@@ -187,7 +187,8 @@ def search_pool(pool: list[dict], pins: list[str], text: str, n: int,
     aliases, tags, description or body — in any form okfy.words knows. `raw`
     is the user's own query when `text` is its expansion: the whole-query name
     check compares the words the user typed, not what a lexicon or crosswalk
-    appended."""
+    appended. `folders`: the top folders of the whole bundle, whatever the pool
+    holds: a query word that starts with one is a path, not prose."""
     by_id = {c["id"]: c for c in pool}
     qt = query_terms(text, domain_tokens(pool, text if raw is None else raw), whole_words)
     results = [dict(_hit(by_id[p]), via="lexicon") for p in pins if p in by_id][:n]
@@ -195,9 +196,9 @@ def search_pool(pool: list[dict], pins: list[str], text: str, n: int,
     bm = BM25([c["tokens"] for c in rest],
               compounds=[c.get("compounds", []) for c in rest] if whole_words else None)
     results += [_hit(rest[i], round(s, 3))
-                for i, s in bm.search(qt, max(0, n - len(results)))]
+                for i, s in bm.search(qt, max(0, n - len(results)), folders)]
     for h in results:
-        h["matched_terms"] = sorted({t.text for t in matched(qt, _words_of(by_id[h["id"]]))})
+        h["matched_terms"] = sorted({t.text for t in matched(qt, _words_of(by_id[h["id"]]), folders)})
     return results
 
 
@@ -228,10 +229,11 @@ def query(bundle: Bundle, text: str, type_: str | None = None, tag: str | None =
         left_out = folder_prefix(exclude_prefix)
         pool = [c for c in pool if not c["id"].startswith(left_out)]
     eff = lexicon.expand(lexicon.load_rows(bundle) if expand else [], text)
-    hits = search_pool(pool, eff["pins"], eff["expanded_query"], n, raw=text, whole_words=whole_words)
+    folders = bundle.folders()
+    hits = search_pool(pool, eff["pins"], eff["expanded_query"], n, raw=text, whole_words=whole_words, folders=folders)
     by_id = {c["id"]: c for c in pool}
     for h in hits:
-        page_facts(bundle, h, matched(h["matched_terms"], _words_of(by_id[h["id"]])), excerpt_tokens)
+        page_facts(bundle, h, matched(h["matched_terms"], _words_of(by_id[h["id"]]), folders), excerpt_tokens)
     return {"results": sort_hits(hits, sort),
             "expanded_query": eff["expanded_query"], "notes": eff["notes"],
             **({"prefix": folder} if prefix is not None else {}),

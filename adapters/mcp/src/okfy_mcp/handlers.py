@@ -9,8 +9,7 @@ from urllib.parse import unquote
 from okfy import federate, frontmatter, history, memory, preedit as core_preedit
 from okfy import proposals, query as q
 from okfy import passages as core_passages
-from okfy.bundle import CommittedBundle
-from okfy.bundle import listing_paths as _listing_paths
+from okfy.bundle import CommittedBundle, listing_paths
 from okfy.codes import CODES
 from okfy.commands.common import _archetype_for
 from okfy.index import load_index
@@ -731,7 +730,7 @@ def _listing(t: Target, type_: str | None, max_items, offset, commit: str | None
     entries: list[dict] = []
     unreadable: list[str] = []
     pages = _at(t, commit).pages() if commit is not None else (
-        (t.bundle.concept_id(path), path) for path in _listing_paths(t.bundle, unreadable))
+        (t.bundle.concept_id(path), path) for path in listing_paths(t.bundle, unreadable))
     for cid, page in pages:
         try:
             # Bound-root check before opening; not a hostile-race closure.
@@ -1009,7 +1008,7 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
             content: str | None = None, patch: list[dict] | None = None,
             note: str = "", evidence: dict | None = None,
             session: Session | None = None, operation_id: str | None = None,
-            write_origin: dict | None = None, write=None,
+            label: str | None = None, span: list[int] | None = None, write=None,
             propose: bool = True) -> dict:
     """Write a concept against the sha256 the agent read. The bundle's
     write policy decides where it goes, not the agent. With type routing, a type in the direct
@@ -1055,7 +1054,7 @@ def h_write(t: Target, concept_id: str, actor: str, expect_sha256: str,
         out = (write or proposals.write_direct)(
             t.bundle, concept_id, actor=actor, expect_sha256=expect_sha256,
             text=content or None, patch=patch, note=note, observed=observed,
-            evidence=evidence, operation_id=operation_id, write_origin=write_origin,
+            evidence=evidence, operation_id=operation_id, label=label, span=span,
             archetype=functools.partial(_schema, t.bundle))
     except ValueError as e:
         env = _refusal_envelope(e)

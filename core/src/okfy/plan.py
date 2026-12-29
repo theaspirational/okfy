@@ -21,7 +21,7 @@ from okfy import evolution, memory, proposals as p, publication
 from okfy.actor import check_actor
 from okfy.bundle import Bundle
 from okfy.evolution import blob, digest, git, head, refuse
-from okfy.validate import PathPolicy, checked_direct_policy
+from okfy.validate import PathPolicy, _memory_name, checked_direct_policy
 
 _NAME = re.compile(r"okfy-plan-[0-9a-f]{32}")
 
@@ -96,18 +96,23 @@ def remove_orphans(scratch, bundle):
 class Plan:
     """One plan, from `begin` to `publish` or `close`. Not for more than one thread at a time."""
 
-    def __init__(self, bundle, plan_id, actor, write_origin):
-        self.live, self.id, self.actor, self.write_origin = bundle, plan_id, actor, write_origin
+    def __init__(self, bundle, plan_id, actor, labels, watch):
+        self.live, self.id, self.actor, self.labels, self.watch = bundle, plan_id, actor, labels, watch
         self.steps = {}         # operation id -> (request digest, whether it took effect, answer)
         self.workspace = self.bundle = self.broken = None
 
     @classmethod
-    def begin(cls, bundle, scratch, plan_id, *, actor, write_origin=None):
-        """(plan, answer); the plan is None when memory cannot be written now."""
+    def begin(cls, bundle, scratch, plan_id, *, actor, label=None, span=None, watch=()):
+        """(plan, answer); the plan is None when memory cannot be written now.
+
+        `watch`: folders of concept IDs (`notes/`) whose pages every answer shows as the plan has them, and
+        that must be as committed when it is published."""
         scratch = check_scratch(scratch)
         if scratch.resolve().is_relative_to(bundle.root.resolve()):
             refuse("the scratch directory must be outside the bundle")
-        plan = cls(bundle, plan_id, check_actor(actor), evolution.check_write_origin(write_origin))
+        if not isinstance(watch, (list, tuple)) or not all(_memory_name(v, directory=True) for v in watch):
+            refuse("watch is a list of folders of concept IDs, each ending in /")
+        plan = cls(bundle, plan_id, check_actor(actor), evolution.check_label(label, span), tuple(watch))
         with p.review_lock(bundle, direct=True):
             plan.policy = checked_direct_policy(bundle)
             if not isinstance(plan.policy, PathPolicy):
@@ -126,7 +131,7 @@ class Plan:
                     refuse(f"the private clone failed ({type(exc).__name__}); nothing was published")
                 raise
         return plan, {"version": 1, "effect": "open", "plan_id": plan_id, "ref": plan.ref, "old": plan.old,
-                      "core": plan.core()}
+                      "watched": plan.watched()}
 
     def _clone(self):
         root = self.workspace / "bundle"
@@ -142,7 +147,7 @@ class Plan:
             refuse("the branch moved while the clone was made")
         if checked_direct_policy(self.bundle) != self.policy:
             refuse("the write policy is not the committed one")
-        self.core_before = {rel: digest(data) for rel, data in publication.core_pages(self.bundle).items()}
+        self.watched_before = {rel: digest(data) for rel, data in publication.pages_in(self.bundle, self.watch).items()}
 
     def close(self):
         """Remove the clone. Safe to repeat."""
@@ -151,21 +156,21 @@ class Plan:
             self._owner.close()
         self.workspace = self.bundle = None
 
-    def core(self):
-        """The pages under core/ as the plan has them now: what the host may show, and no path to it."""
+    def watched(self):
+        """The pages of the watched folders as the plan has them now."""
         return [{"path": rel, "sha256": digest(data), "content": data.decode("utf-8")}
-                for rel, data in publication.core_pages(self.bundle).items()]
+                for rel, data in publication.pages_in(self.bundle, self.watch).items()]
 
     # Same arguments as the function each of them runs; the bundle is the plan's own.
 
     def write(self, _bundle, concept_id, *, actor, expect_sha256, operation_id, text=None, patch=None, note="",
-              observed=None, archetype=None, evidence=None, write_origin=None):
+              observed=None, archetype=None, evidence=None, label=None, span=None):
         request = evolution.write_request(concept_id, base=expect_sha256, actor=actor, text=text, patch=patch,
-                                          note=note, evidence=evidence, write_origin=write_origin)
+                                          note=note, evidence=evidence, label=label, span=span)
         return self._step(operation_id, request, lambda: p.write_direct(
             self.bundle, concept_id, actor=actor, expect_sha256=expect_sha256, text=text, patch=patch, note=note,
             observed=observed, archetype=archetype, evidence=evidence, operation_id=operation_id,
-            write_origin=write_origin))
+            label=label, span=span))
 
     def reorganize(self, *, action, source, bases, actor, operation_id, destination=None, extract=None,
                    archetype=None):
@@ -186,9 +191,10 @@ class Plan:
             if was != request:
                 raise evolution.ReceiptConflict("E_MEMORY_OPERATION: operation_id already used for a "
                                                 "different request — do not reuse IDs")
-            return {**answer, "replayed": True, "core": self.core()}
-        if document["actor"] != self.actor or document.get("write_origin") not in (None, self.write_origin):
-            refuse("a plan has one actor and one write_origin, those it was begun with")
+            return {**answer, "replayed": True, "watched": self.watched()}
+        if document["actor"] != self.actor or any(k in document and document[k] != self.labels.get(k)
+                                                  for k in ("label", "span")):
+            refuse("a plan has one actor, one label and one span, those it was begun with")
         # `_seal` puts the plan's ID in the place of this one, which must be found nowhere else.
         if operation_id in json.dumps(document) or any(operation_id.encode() in (blob(
                 self.bundle, "HEAD", rel) or b"") for rel in (publication.LOG, memory.MEMORY_FILE)):
@@ -213,7 +219,7 @@ class Plan:
         out.update(effect="staged" if effective else "no-op", persisted=False, channel="plan", plan_id=self.id,
                    step=len(self.steps) + 1, operation_id=operation_id, request=request, replayed=False)
         self.steps[operation_id] = request, effective, out
-        return {**out, "core": self.core()}
+        return {**out, "watched": self.watched()}
 
     def _clean(self, rev):
         return head(self.bundle) == rev and not git(self.bundle, "status", "--porcelain", "-z", "--untracked-files=all",
@@ -252,10 +258,10 @@ class Plan:
         gap = b"\n" if base and not base.endswith(b"\n") else b""
         return publication.Staged(
             id=self.id, ref=self.ref, old=self.old, policy=self.policy, actor=self.actor,
-            write_origin=self.write_origin, steps=list(self.steps), requests=requests, bases=bases, pages=pages,
+            labels=self.labels, steps=list(self.steps), requests=requests, bases=bases, pages=pages,
             rows=gap + "".join(rows).encode("utf-8"), log=log,
-            tree=publication._tree_entries(self.bundle, "HEAD"), core_before=self.core_before,
-            core={rel: digest(data) for rel, data in publication.core_pages(self.bundle).items()})
+            tree=publication._tree_entries(self.bundle, "HEAD"), watch=self.watch, watched_before=self.watched_before,
+            watched={rel: digest(data) for rel, data in publication.pages_in(self.bundle, self.watch).items()})
 
     def publish(self, steps, host):
         """Publish the whole plan as one commit, or nothing. `steps`: the operation ids of all its

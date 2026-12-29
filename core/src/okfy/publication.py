@@ -28,7 +28,7 @@ What is new, and why git or OKFy does not already do it:
   but not why, so the answer has to come from the refs and the branch's complete history.
 
 The caller keeps the intent (see `Host`). OKFy stores no copy of it, and it holds
-lengths and hashes, never file contents. See docs/evolutionary-memory.md.
+lengths and hashes, never file contents. See docs/published-plans.md.
 """
 import contextlib
 import fcntl
@@ -48,17 +48,16 @@ from okfy import frontmatter, memory, proposals as p
 from okfy.actor import utc_now
 from okfy.bundle import PROPOSAL_DIR
 from okfy.deadlocks import move_dead_locks
-from okfy.evolution import (REVIEW_SEQ_TRAILER, Operation, ReceiptConflict, _check_retirement, _rows,
-                            active_docs, blob, digest, fragment_problem, git, head, links_to,
+from okfy.evolution import (Operation, ReceiptConflict, _check_retirement, _rows,
+                            active_docs, blob, commit_message, digest, fragment_problem, git, head, links_to,
                             only_proposals, only_salvaged, pending_rows, refuse, regular_path,
-                            salvage_line, salvage_record, write_origin_subject)
+                            salvage_line, salvage_record)
 from okfy.gitenv import run_git
 from okfy.index import index_path
 from okfy.validate import checked_direct_policy, ledger_prefix_check
 
 EPOCH = "refs/okfy/epoch"
 LOG = "log.md"
-CORE = "core/"
 UUID_RE = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
 _OID = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -94,7 +93,7 @@ class Staged:
     old: str
     policy: object
     actor: str
-    write_origin: dict | None
+    labels: dict                # the checked label and span, only what was given
     steps: list[str]            # operation ids, also of steps that changed nothing
     requests: list[str]         # request digests of the steps that took effect
     bases: dict[str, str]       # every page touched at any step: sha256 at `old`, or absent
@@ -102,8 +101,9 @@ class Staged:
     rows: bytes                 # what the plan adds to `old`'s ledger
     log: bytes
     tree: dict[str, tuple[str, str]]    # path -> (mode, object id) at the end, ledger and log left out
-    core_before: dict[str, str]         # path -> sha256 under core/
-    core: dict[str, str]
+    watch: tuple[str, ...]      # folders whose pages must be as committed, whether the plan touches them or not
+    watched_before: dict[str, str]      # path -> sha256 of their pages
+    watched: dict[str, str]
 
 
 class Held(Exception):
@@ -726,14 +726,15 @@ def look(bundle, policy, plan_id, bases, requests=()):
     return op
 
 
-def core_pages(bundle):
-    """{path: bytes} of the pages under core/ in this worktree."""
+def pages_in(bundle, folders):
+    """{path: bytes} of the pages below these folders in this worktree."""
     out = {}
-    for base, _, names in os.walk(bundle.root / CORE):
-        for name in names:
-            if name.endswith(".md"):
-                path = regular_path(bundle, bundle.root / os.path.relpath(os.path.join(base, name), bundle.root))
-                out[path.relative_to(bundle.root).as_posix()] = path.read_bytes()
+    for folder in folders:
+        for base, _, names in os.walk(bundle.root / folder):
+            for name in names:
+                if name.endswith(".md"):
+                    path = regular_path(bundle, bundle.root / os.path.relpath(os.path.join(base, name), bundle.root))
+                    out[path.relative_to(bundle.root).as_posix()] = path.read_bytes()
     return dict(sorted(out.items()))
 
 
@@ -759,8 +760,8 @@ def _check_live(bundle, staged, first=None):
         tail = _staged_tail(bundle, rel, staged.old)
         if tail is None or tail and not (live or b"").startswith((blob(bundle, staged.old, rel) or b"") + tail):
             refuse(f"{rel} has a staged change; the owner must settle it")
-    if {rel: digest(data) for rel, data in core_pages(bundle).items()} != staged.core_before:
-        refuse(f"a page under {CORE} is not as committed")
+    if {rel: digest(data) for rel, data in pages_in(bundle, staged.watch).items()} != staged.watched_before:
+        refuse(f"a page under {', '.join(staged.watch)} is not as committed")
     for data in staged.pages.values():
         if data is not None:        # only the live bundle may have a corpus around it
             p._check_proposal_sources(bundle, frontmatter.parse(p._text(data))[0])
@@ -808,11 +809,8 @@ def _commit_plan(op, staged):
         if not done or done[-1][0] != receipt["request"]:
             done.append((receipt["request"], receipt["operation"], []))
         done[-1][2].append(row["target"])
-    seq = (staged.write_origin or {}).get("seq")
-    message, author = p._attributed(
-        f"{write_origin_subject(staged.write_origin)}: "
-        + "; ".join(f"{action}: {', '.join(pages)}" for _, action, pages in done)
-        + f"\n\nOkfy-Operation: {staged.id}" + (f"\n{REVIEW_SEQ_TRAILER}: {seq[0]}-{seq[1]}" if seq else ""),
+    message, author = p._attributed(commit_message(
+        "; ".join(f"{action}: {', '.join(pages)}" for _, action, pages in done), staged.id, staged.labels),
         staged.actor, "\n")
     # commit-tree reads user.* itself, but signs only when told to.
     sign = run_git(b.root, "config", "--type=bool", "--get", "commit.gpgsign", capture_output=True)
@@ -848,7 +846,7 @@ def publish(bundle, staged, host, lock):
     evidence = op.verify(new)
     try:
         attempt = host.ready({"version": 1, "plan_id": op.id, "ref": staged.ref, "old": staged.old, "new": new,
-                              "request": op.request, "steps": list(staged.steps), "core": dict(staged.core)})
+                              "request": op.request, "steps": list(staged.steps), "watched": dict(staged.watched)})
         if not isinstance(attempt, str) or not UUID_RE.fullmatch(attempt) or attempt == op.id or (
                 epoch.strip("0") and _read_epoch(bundle, epoch)["attempt"] == attempt):
             raise ValueError("not a fresh attempt")
@@ -923,13 +921,6 @@ def _bind(bundle, intent):
     except (KeyError, TypeError, AttributeError):
         ok = False
     if not ok:
-        if (isinstance(intent, dict) and type(intent.get("version")) is int and intent["version"] == 1
-                and intent.get("phase") in _OUTSTANDING):
-            refuse("this open intent has version 1, from the unreleased per-operation experiment. This OKFy "
-                   "neither settles nor migrates it, and changed nothing. Keep the intent and recover it with "
-                   "the local OKFy commit b47ec0f2, which reads version 1 and is the tested one for a "
-                   "publication left open on a branch whose name is not ASCII. The OKFy that wrote it may "
-                   "fail there again")
         refuse("not a publication intent this version wrote")
     op = PlanOperation(bundle, checked_direct_policy(bundle), intent["operation_id"], {}, probe=False)
     op.request = intent["request"]      # `verify` holds the rows to it
@@ -1028,7 +1019,7 @@ def _read_ledger(bundle):
 def ledger_state(bundle):
     """What `meta/memory.jsonl` holds beyond HEAD's version of it, as lengths and SHA256 only, for
     a host that must decide whether its pending proposals are intact. Changes nothing and proposes
-    no repair. Always answers with every key; docs/evolutionary-memory.md has the table.
+    no repair. Always answers with every key; docs/published-plans.md has the table.
 
     `valid`: the committed bytes, then only complete proposal rows, perhaps none. `torn`: the same
     and then a last row without its LF; `torn.kind` says whether that is a whole proposal row, a

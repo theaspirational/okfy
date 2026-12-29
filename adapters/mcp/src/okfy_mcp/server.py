@@ -1,11 +1,11 @@
-"""FastMCP server (stdio; streamable HTTP via `serve_http`): binds one Bundle/Workspace (path at launch) to eight
+"""FastMCP server (stdio; streamable HTTP via `serve_http`): binds one Bundle/Workspace (path at launch) to eleven
 tools. Protocol surface lives here; logic in handlers.py (ADR-0012).
 
 v0.27 (A9): every tool below dispatches its handler call through
 `handlers.safe_call` rather than calling it directly — that's the one
 place an uncoded core refusal (ValueError/KeyError with no leading
 `E_<NAME>: `) is turned into the documented `{error, message, way_out}`
-envelope, structurally, for all eight tools at once. See handlers.py's
+envelope, structurally, for all eleven tools at once. See handlers.py's
 E_MCP_REFUSAL comment for the reasoning and for why this does not catch
 every exception type."""
 from pathlib import Path
@@ -200,9 +200,9 @@ def build_server(path: Path, journal: Path | None = None,
         federated result.
 
         Dated concepts (bundle mode only): a concept may carry period_start
-        and period_end in its frontmatter (e.g. one timeline entry per memory
-        review). exclude_type drops whole types from the ranking, e.g.
-        ["timeline"] so dated entries do not crowd out topic pages.
+        and period_end in its frontmatter (e.g. a meeting note or a journal
+        entry). exclude_type drops whole types from the ranking, e.g.
+        ["Meeting"] so dated entries do not crowd out topic pages.
         period_from / period_to (a bare date like 2026-12-16, which covers
         that whole day, or an ISO 8601 timestamp) keep only concepts whose
         period overlaps the window; either may be left out, and a concept
@@ -568,7 +568,8 @@ def build_server(path: Path, journal: Path | None = None,
     def okfy_write(concept_id: str, expect_sha256: str, actor: str | None = None,
                    content: str | None = None, patch: list[dict] | None = None,
                    note: str = "", evidence: dict | None = None,
-                   operation_id: str | None = None, write_origin: dict | None = None) -> dict:
+                   operation_id: str | None = None, label: str | None = None,
+                   span: list[int] | None = None) -> dict:
         """Write one concept against the bytes you read. expect_sha256 is the
         sha256 okfy_show returned for it, or the literal "absent" to create a
         concept that must not exist yet. Pass content (a full concept .md,
@@ -593,16 +594,17 @@ def build_server(path: Path, journal: Path | None = None,
         in the document. An optional operation_id (UUID) permits identical replay
         of a committed direct write; not supported for proposals or legacy writes.
         effect is committed, no-op, or uncertain on indeterminate persistence.
-        An optional write_origin says why a direct write was made, for the commit subject:
-        {kind: "memory-review", trigger: early|cache-ttl|quiet|context-full|gap|manual|proactive|unknown,
-        gap: N (only with trigger gap), seq: [first, last] (optional)}. It is part of
-        the request an operation_id is bound to; not supported for proposals or legacy writes.
+        An optional label (up to 40 characters: lower-case words and digits, such as `nightly` or
+        `import #3`) is your word for why a direct write was made; the commit subject carries it. An
+        optional span [first, last] is the part of your source it was made from, kept as a commit
+        trailer. Both are part of the request an operation_id is bound to; not supported for
+        proposals or legacy writes.
         A direct write cannot change the concept's type or its verified / generated / stale
         / supersedes fields — leave them as okfy_show returned them."""
         out = mutation_result(lambda: handlers.h_write(
             target, concept_id=concept_id, actor=actor_for(actor, write=True, verified=oidc is not None),
-            session=session, expect_sha256=expect_sha256, content=content, patch=patch, note=note,
-            evidence=evidence, operation_id=operation_id, write_origin=write_origin))
+            expect_sha256=expect_sha256, content=content, patch=patch, note=note,
+            evidence=evidence, session=session, operation_id=operation_id, label=label, span=span))
         if jrnl is not None and "error" not in out:
             jrnl.write("write", proposed_target=concept_id,
                       channel=out.get("channel"))
@@ -640,12 +642,16 @@ def build_server(path: Path, journal: Path | None = None,
                 extract=extract, archetype=lambda: handlers._schema(target.bundle)))
 
     if plans is not None and not target.is_workspace:
-        def okfy_plan_begin(plan_id: str, actor: str, write_origin: dict | None = None) -> dict:
+        def okfy_plan_begin(plan_id: str, actor: str, label: str | None = None,
+                            span: list[int] | None = None, watch: list[str] | None = None) -> dict:
             """For the host, not for a model. Open this connection's one plan: a private clone of the
             committed bundle, for okfy_write, okfy_reorganize, okfy_show and okfy_links with the same
-            plan_id (a fresh UUID). Writes nothing to the bundle. Returns {version, effect: "open",
-            plan_id, ref, old, core: [{path, sha256, content}]}."""
-            return mutation_result(lambda: plans.begin(plan_id, actor, write_origin))
+            plan_id (a fresh UUID). Writes nothing to the bundle. label and span are those of
+            okfy_write, for the plan's one commit. watch: folders of concept IDs (each ending in /)
+            whose pages every answer shows as the plan has them. Returns {version, effect: "open",
+            plan_id, ref, old, watched: [{path, sha256, content}]}."""
+            return mutation_result(lambda: plans.begin(
+                plan_id, actor, label=label, span=span, watch=watch or ()))
 
         def okfy_plan_discard(plan_id: str) -> dict:
             """For the host, not for a model. Drop the open plan. Nothing of it was published."""

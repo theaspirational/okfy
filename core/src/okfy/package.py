@@ -342,7 +342,7 @@ gap/flag/supersede, evidence kinds, `okfy fresh`).
 <!-- /okfy:memory -->
 """
 
-EVOLUTIONARY_BLOCK = """# Evolutionary memory bundle
+PATH_ROUTED_BLOCK = """# Path-routed memory bundle
 
 Read `meta/purpose.md` first. Use `okfy_overview(listing=true)` for the live
 inventory or `index.md` for the packaged map. Search and show before editing.
@@ -354,7 +354,7 @@ require operator review. See `protocols/memory.md`.
 <!-- /okfy:memory -->
 """
 
-EVOLUTIONARY_PROTOCOL = """# Evolutionary memory
+PATH_ROUTED_PROTOCOL = """# Path-routed memory
 
 Use the live listing, show the pages involved, and keep provenance with the
 text. Choose the hierarchy under the configured prefixes. Write with a fresh
@@ -478,7 +478,7 @@ def render_agents_md(bundle: Bundle, archetype: Archetype, shard: bool = False) 
     p = bundle.purpose()
     policy, problems = direct_policy(p)
     if isinstance(policy, PathPolicy) and not problems:
-        return EVOLUTIONARY_BLOCK
+        return PATH_ROUTED_BLOCK
     tmpl = Template((archetype.root / archetype.consumption_protocol).read_text(encoding="utf-8"))
     plan = bundle.plan()
     declared = (plan.meta.get("types") if plan else None)
@@ -589,7 +589,7 @@ def _write_memory_protocol(bundle: Bundle, write_policy: str) -> None:
         p.parent.mkdir(exist_ok=True)
         from okfy.validate import PathPolicy, direct_policy
         policy, problems = direct_policy(bundle.purpose())
-        protocol = (EVOLUTIONARY_PROTOCOL if isinstance(policy, PathPolicy) and not problems
+        protocol = (PATH_ROUTED_PROTOCOL if isinstance(policy, PathPolicy) and not problems
                     else MEMORY_PROTOCOL)
         p.write_text(GENERATED_MARKER + protocol, encoding="utf-8")
     elif p.is_file() and _is_generated_file(p):

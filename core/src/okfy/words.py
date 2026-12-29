@@ -93,7 +93,8 @@ def prose_parts(word: str, folders: Container[str] = ()) -> list[str]:
     """The words of a compound made of letters only (follow-up, tea/coffee).
     None for a version, a numbered ID or a concept path, one that starts with one of the bundle's
     top `folders`: their parts mean something else."""
-    if not _PROSE.fullmatch(word) or word.partition("/")[0] in folders:
+    top, slash, _ = word.partition("/")
+    if not _PROSE.fullmatch(word) or (slash and top in folders):
         return []
     return re.split(r"[-/]", word)
 

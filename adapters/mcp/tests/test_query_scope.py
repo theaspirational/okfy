@@ -11,7 +11,7 @@ import pytest
 
 from okfy import frontmatter, index
 from okfy.bm25 import BM25, NEAR_WEIGHT, STOPWORDS, query_terms, tokenize
-from okfy.bundle import Bundle
+from okfy.bundle import Bundle, CommittedBundle
 from okfy.query import query
 from okfy.words import compounds, excerpt, stem
 from okfy_mcp import handlers
@@ -121,6 +121,17 @@ def test_a_path_into_a_folder_that_is_not_searched_is_still_a_path(root):
     assert query(Bundle(root), "core/standing", prefix="notes/", whole_words=True)["results"] == []
     at = commit(root)
     assert query(Bundle(root), "core/standing", prefix="notes/", whole_words=True, commit=at)["results"] == []
+    # A folder's own name without a slash is a word, and so is that of a folder with no page.
+    write(root, {"post-mortem/a": page(body="x"), "notes/mortem": page(body="A post mortem.")})
+    (root / "steel").mkdir()
+    (root / "steel/plan.png").write_bytes(b"")
+    assert ids(root, "post-mortem", prefix="notes/", whole_words=True) == ["mortem"]
+    at = commit(root)
+    assert Bundle(root).folders() == CommittedBundle(root, at).folders() == {"core", "meta", "notes", "post-mortem"}
+    # A link, wherever it leads, is no folder of the bundle and stops no search.
+    (root / "steel-link").symlink_to("/nonexistent/x")
+    (root / "notes-link").symlink_to(root / "notes")
+    assert Bundle(root).folders() == {"core", "meta", "notes", "post-mortem"}
     # Of a folder that the bundle does not have, the parts are words.
     assert ids(root, "steel/standing", prefix="notes/", whole_words=True) == ["desk"]
 

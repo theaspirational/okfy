@@ -132,8 +132,12 @@ class Bundle:
                     yield cid, raw
 
     def folders(self) -> set[str]:
-        """The top folders that concept IDs start with."""
-        return {p.name for p in self.root.iterdir() if p.is_dir() and _is_concept_path((p.name, "page.md"))}
+        """The top folders that concept IDs start with. A link is none: its pages are not read either."""
+        with os.scandir(self.root) as scan:
+            tops = [e.name for e in scan if e.is_dir(follow_symlinks=False)]
+        return {top for top in tops
+                if any(f.endswith(".md") and _is_concept_path((top, f))
+                       for _, _, files in os.walk(self.root / top) for f in files)}
 
     def page(self, cid: str) -> bytes | None:
         path = self.root / f"{cid}.md"

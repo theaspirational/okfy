@@ -11,7 +11,7 @@ import pytest
 
 from okfy import frontmatter, index
 from okfy.bm25 import BM25, NEAR_WEIGHT, STOPWORDS, query_terms, tokenize
-from okfy.bundle import Bundle
+from okfy.bundle import Bundle, CommittedBundle
 from okfy.query import query
 from okfy.words import compounds, excerpt, stem
 from okfy_mcp import handlers
@@ -116,6 +116,26 @@ def test_whole_words_keeps_versions_ids_and_paths_whole(root):
     assert ids(root, "rc.7") != []
 
 
+def test_a_path_into_a_folder_that_is_not_searched_is_still_a_path(root):
+    write(root, {"core/standing": page(body="Rules."), "notes/desk": page(body="A standing desk with a steel core.")})
+    assert query(Bundle(root), "core/standing", prefix="notes/", whole_words=True)["results"] == []
+    at = commit(root)
+    assert query(Bundle(root), "core/standing", prefix="notes/", whole_words=True, commit=at)["results"] == []
+    # A folder's own name without a slash is a word, and so is that of a folder with no page.
+    write(root, {"post-mortem/a": page(body="x"), "notes/mortem": page(body="A post mortem.")})
+    (root / "steel").mkdir()
+    (root / "steel/plan.png").write_bytes(b"")
+    assert ids(root, "post-mortem", prefix="notes/", whole_words=True) == ["mortem"]
+    at = commit(root)
+    assert Bundle(root).folders() == CommittedBundle(root, at).folders() == {"core", "meta", "notes", "post-mortem"}
+    # A link, wherever it leads, is no folder of the bundle and stops no search.
+    (root / "steel-link").symlink_to("/nonexistent/x")
+    (root / "notes-link").symlink_to(root / "notes")
+    assert Bundle(root).folders() == {"core", "meta", "notes", "post-mortem"}
+    # Of a folder that the bundle does not have, the parts are words.
+    assert ids(root, "steel/standing", prefix="notes/", whole_words=True) == ["desk"]
+
+
 @pytest.mark.parametrize("asked", ["bundle-memory/okfy.ts", "extensions/bundle-memory", "acme/agent-host", "5.5", "0.32.0"])
 def test_a_part_of_a_path_or_a_version_without_its_name_is_found(root, asked):
     bodies(root, path="extensions/bundle-memory/okfy.ts of https://github.com/acme/agent-host with gpt-5.5 on v0.32.0",
@@ -144,9 +164,9 @@ def test_a_compound_of_letters_also_matches_by_its_parts_for_less(root):
 @pytest.mark.parametrize("asked", ["2026-12-15", "2026-12"])
 def test_a_day_or_month_finds_timestamps_and_the_period_of_a_record(root, asked):
     stamp = "2026-12-15T10:00:00Z"
-    write(root, {"notes/record": page(type_="timeline", body="Earlier.", period_start=stamp),
-                 "notes/late": page(type_="timeline", body="Later.", period_end="'2026-12-15T22:30:01.123+02:00'"),
-                 "notes/other": page(type_="timeline", body="Other.", period_start="2025-12-15T10:00:00Z")})
+    write(root, {"notes/record": page(type_="Meeting", body="Earlier.", period_start=stamp),
+                 "notes/late": page(type_="Meeting", body="Later.", period_end="'2026-12-15T22:30:01.123+02:00'"),
+                 "notes/other": page(type_="Meeting", body="Other.", period_start="2025-12-15T10:00:00Z")})
     bodies(root, text=f"`{stamp}`", end=f"{stamp}. Next.", no="2026-12-150 task-2026-12-15 2026-12-15T10x 2026-12-32T10:00:00Z "
            f"{stamp}extra {stamp}.4 2026-12-15T26:00:00Z")
     assert sorted(ids(root, asked, whole_words=True)) == ["end", "late", "record", "text"]
@@ -184,10 +204,10 @@ def test_prefix_searches_one_folder_ranked_on_its_own(root):
 
 
 def test_exclude_prefix_leaves_one_folder_out_by_its_name_and_not_its_type(root):
-    write(root, {"notes/a": page(body="garden"), "notes/timeline/x": page(type_="timeline", body="garden"),
-                 "notes/misfiled": page(type_="timeline", body="garden"), "notes/timeline-old/y": page(body="garden")})
-    out = query(Bundle(root), "garden", prefix="notes/", exclude_prefix="notes/timeline")
-    assert sorted(h["id"] for h in out["results"]) == ["notes/a", "notes/misfiled", "notes/timeline-old/y"]
+    write(root, {"notes/a": page(body="garden"), "notes/meetings/x": page(type_="Meeting", body="garden"),
+                 "notes/misfiled": page(type_="Meeting", body="garden"), "notes/meetings-old/y": page(body="garden")})
+    out = query(Bundle(root), "garden", prefix="notes/", exclude_prefix="notes/meetings")
+    assert sorted(h["id"] for h in out["results"]) == ["notes/a", "notes/meetings-old/y", "notes/misfiled"]
 
 
 # ------------------------------------------------------------ commit
@@ -241,7 +261,7 @@ def test_a_page_that_does_not_parse_is_found_by_its_text_and_hides_no_other(root
                  "notes/shape": "---\ntype: [a]\naliases: 5\n---\ngarden"})
     (root / "notes/bytes.md").write_bytes(b"\xffgarden \xfe garden")
     v = commit(root)
-    for more in ({}, {"commit": v}, {"exclude_type": ["timeline"]}):
+    for more in ({}, {"commit": v}, {"exclude_type": ["Meeting"]}):
         assert sorted(ids(root, "garden", **more)) == ["bare", "broken", "bytes", "good", "shape"]
 
 
@@ -330,18 +350,18 @@ def test_a_pipe_among_the_pages_does_not_stop_the_search(root):
 
 def test_searches_of_two_folders_in_turn_parse_each_page_once(root, monkeypatch):
     bodies(root, a="garden", b="gardens")
-    write(root, {"notes/timeline/r": page(type_="timeline", body="garden")})
+    write(root, {"notes/meetings/r": page(type_="Meeting", body="garden")})
     parsed, parse = [], frontmatter.parse
     monkeypatch.setattr(index.frontmatter, "parse", lambda text, fast=False: parsed.append(text) or parse(text, fast))
     entries = lambda prefix: [e["id"] for e in index.search_entries(Bundle(root), prefix)]  # noqa: E731
     monkeypatch.setattr(index, "_searched", {})
     for _ in range(2):
-        assert entries("notes/") == ["notes/a", "notes/b", "notes/timeline/r"]
-        assert entries("notes/timeline/") == ["notes/timeline/r"]
+        assert entries("notes/") == ["notes/a", "notes/b", "notes/meetings/r"]
+        assert entries("notes/meetings/") == ["notes/meetings/r"]
     assert len(parsed) == 3
     (root / "notes/b.md").unlink()
     entries("notes/")
-    assert {e["id"] for e in index._searched.values()} == {"notes/a", "notes/timeline/r"}
+    assert {e["id"] for e in index._searched.values()} == {"notes/a", "notes/meetings/r"}
 
 
 def test_a_cache_written_before_compounds_were_indexed_is_not_searched(root):
@@ -350,7 +370,7 @@ def test_a_cache_written_before_compounds_were_indexed_is_not_searched(root):
     built = index.build_index(Bundle(root))
     for e in built["concepts"]:
         e.pop("compounds", None)
-    old = {**built, "schema": "okfy-index@2", "content_fingerprint": index.content_digest(built["concepts"])}
+    old = {**built, "schema": "okfy-index@3", "content_fingerprint": index.content_digest(built["concepts"])}
     (root / "meta/package.json").write_text("{}")
     index.save_index(Bundle(root), old)
     assert ids(root, "rc.4", whole_words=True) == ["a"]

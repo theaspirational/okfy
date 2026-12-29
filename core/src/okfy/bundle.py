@@ -131,6 +131,14 @@ class Bundle:
                 if raw is not None:
                     yield cid, raw
 
+    def folders(self) -> set[str]:
+        """The top folders that concept IDs start with. A link is none: its pages are not read either."""
+        with os.scandir(self.root) as scan:
+            tops = [e.name for e in scan if e.is_dir(follow_symlinks=False)]
+        return {top for top in tops
+                if any(f.endswith(".md") and _is_concept_path((top, f))
+                       for _, _, files in os.walk(self.root / top) for f in files)}
+
     def page(self, cid: str) -> bytes | None:
         path = self.root / f"{cid}.md"
         try:
@@ -209,6 +217,9 @@ class CommittedBundle(Bundle):
         self._read.update((oid, data) for oid, (_, data) in objects.items())
         for cid, oid in wanted.items():
             yield cid, self._read[oid]
+
+    def folders(self) -> set[str]:
+        return {cid.partition("/")[0] for cid in self._oids if "/" in cid}
 
     def page(self, cid: str) -> bytes | None:
         oid = self._oids.get(cid)

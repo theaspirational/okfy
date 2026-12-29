@@ -31,7 +31,7 @@ from okfy import plan as planning, publication
 from okfy.evolution import refuse
 
 SCRATCH_ENV = "OKFY_PUBLICATION_SCRATCH"
-METHOD, READY, RECORD = "host/command", "okfy/publication-ready", "okfy/publication-record"
+READY, RECORD = "okfy/publication-ready", "okfy/publication-record"      # request methods
 RECORD_SECONDS = 30
 
 
@@ -42,20 +42,20 @@ class StdioHost:
         self._session = session
 
     def ready(self, announcement: dict) -> str:
-        answer = anyio.from_thread.run(self._ask, {"command": READY, "ready": announcement})
+        answer = anyio.from_thread.run(self._ask, READY, {"ready": announcement})
         if set(answer) != {"attempt"} or not isinstance(answer["attempt"], str) \
                 or not publication.UUID_RE.fullmatch(answer["attempt"]):
             raise RuntimeError("the host did not name the attempt it opened")
         return answer["attempt"]
 
     def record(self, intent: dict) -> None:
-        answer = anyio.from_thread.run(self._ask, {"command": RECORD, "intent": intent})
+        answer = anyio.from_thread.run(self._ask, RECORD, {"intent": intent})
         # `is True`: 1 == True, and only the literal is the contract.
         if set(answer) != {"stored"} or answer["stored"] is not True:
             raise RuntimeError("the host did not confirm that it stored the intent")
 
-    async def _ask(self, params: dict) -> dict:
-        request = Request[dict[str, Any], str](method=METHOD, params=params)
+    async def _ask(self, method: str, params: dict) -> dict:
+        request = Request[dict[str, Any], str](method=method, params=params)
         with anyio.fail_after(RECORD_SECONDS):
             answer = (await self._session.send_request(request, RootModel[Any])).root
         if not isinstance(answer, dict):
@@ -87,12 +87,12 @@ class Plans:
                 refuse("plan_id does not name the open plan of this connection; nothing was written")
             yield self._plan
 
-    def begin(self, plan_id, actor, write_origin):
+    def begin(self, plan_id, actor, **options):
         with self._one_call():
             if self._plan is not None:
                 refuse("a plan is open on this connection; publish or discard it first")
             self._plan, answer = planning.Plan.begin(self.bundle, self.scratch, plan_id, actor=actor,
-                                                     write_origin=write_origin)
+                                                     **options)
             return answer
 
     def publish(self, plan_id, steps, host):

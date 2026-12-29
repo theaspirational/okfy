@@ -1,6 +1,6 @@
 """`okfy migrate seed-uid`: a bundle unpacked from a shared seed commit gets its own bundle_uid.
 
-A synthetic seed (operator DNA, the meta pages, the memory protocol; no bundle_uid), real git, the real
+A synthetic seed (two pages, the meta pages, the memory protocol; no bundle_uid), real git, the real
 command line (`okfy.cli.main`). Every refusal is checked against a full inventory of the copy: the files,
 the index and the history are what they were."""
 import asyncio
@@ -13,22 +13,22 @@ import uuid
 
 import pytest
 
-from okfy import frontmatter, ids
+from okfy import ids
 from okfy.bundle import Bundle
 from okfy.cli import main
 from okfy.gitenv import run_git
 from okfy_mcp.server import build_server
 
-DNA = {
-    "dna/00-identity.md": "---\ntype: Memory\ntitle: Identity\ndescription: Operator-seeded identity.\n---\n# Identity\n\n- An assistant.\n",
-    "dna/10-discipline.md": "---\ntype: Memory\ntitle: Discipline\ndescription: Operator-seeded rules.\n---\n# Discipline\n\n- Read notes.\n",
+PAGES = {
+    "rules/00-identity.md": "---\ntype: Memory\ntitle: Identity\ndescription: Seeded identity.\n---\n# Identity\n\n- An assistant.\n",
+    "rules/10-discipline.md": "---\ntype: Memory\ntitle: Discipline\ndescription: Seeded rules.\n---\n# Discipline\n\n- Read notes.\n",
 }
 SEED = {
-    **DNA,
+    **PAGES,
     ".gitignore": ".okfy-cache/\n",
-    "meta/purpose.md": "---\ntype: Purpose\ntitle: Agent memory\nlanguage: en\nwrite_policy: proposals\ndirect:\n  prefixes: [core/, notes/]\n---\nA fresh bundle.\n",
+    "meta/purpose.md": "---\ntype: Purpose\ntitle: Agent memory\nlanguage: en\nwrite_policy: proposals\ndirect:\n  types: [Memory]\n---\nA fresh bundle.\n",
     "meta/corpus.md": "---\ntype: CorpusSnapshot\n---\nNo imported corpus.\n",
-    "meta/extraction-plan.md": "---\ntype: ExtractionPlan\ntypes: [Memory]\n---\nOperator DNA only.\n",
+    "meta/extraction-plan.md": "---\ntype: ExtractionPlan\ntypes: [Memory]\n---\nThe seeded pages only.\n",
     "protocols/memory.md": "# Memory\n\n- A protocol.\n",
 }
 NOTE = "---\ntype: Memory\ntitle: A note\ndescription: A note.\nokf_id: 5b0c9a4e-9a43-4d0c-8a37-0d6b3a4f8f11\n---\n# A note\n\nA fact.\n"
@@ -118,7 +118,7 @@ def test_two_copies_of_one_seed_get_two_uids_and_nothing_else_changes(seed, tmp_
         assert (root / "meta/purpose.md").read_text() == SEED["meta/purpose.md"].replace(
             "---\n", f"---\nbundle_uid: {uid}\n", 1)
         assert Bundle(root).purpose()["bundle_uid"] == uid
-        # Every other file is the seed's, byte for byte: the DNA, and no okf_id anywhere, no log.md.
+        # Every other file is the seed's, byte for byte: the pages, and no okf_id anywhere, no log.md.
         for rel, text in SEED.items():
             if rel != "meta/purpose.md":
                 assert (root / rel).read_bytes() == text.encode(), rel
@@ -131,7 +131,7 @@ def test_two_copies_of_one_seed_get_two_uids_and_nothing_else_changes(seed, tmp_
 
 def test_migrate_ids_is_unchanged_and_is_why_the_command_exists(seed, tmp_path, capsys):
     """`migrate ids` derives the uid from the seed's commit: two copies get the same one. It also gives the
-    DNA pages an okf_id and writes log.md. All of that is as before this command."""
+    seeded pages an okf_id and writes log.md. All of that is as before this command."""
     uids = []
     for name in ("a", "b"):
         root = unpack(seed, tmp_path / name)
@@ -139,10 +139,10 @@ def test_migrate_ids_is_unchanged_and_is_why_the_command_exists(seed, tmp_path, 
         assert main(["migrate", "ids", str(root)]) == 0
         out = json.loads(capsys.readouterr().out)
         assert sorted(out) == ["bundle_uid", "okf_id"]
-        assert out["okf_id"] == ["dna/00-identity", "dna/10-discipline"]
+        assert out["okf_id"] == ["rules/00-identity", "rules/10-discipline"]
         uids.append(out["bundle_uid"])
         assert uuid.UUID(out["bundle_uid"]).version == 5
-        assert "okf_id:" in (root / "dna/00-identity.md").read_text()
+        assert "okf_id:" in (root / "rules/00-identity.md").read_text()
         assert (root / "log.md").is_file()
         # A rerun is still a no-op, and the new command now refuses this bundle.
         assert main(["migrate", "ids", str(root)]) == 0
@@ -202,7 +202,7 @@ def test_a_copy_that_is_not_clean_is_refused(seed, tmp_path, capsys, dirty):
         (root / "notes").mkdir()
         (root / "notes/x.md").write_text("x\n")
     elif dirty == "modified":
-        (root / "dna/00-identity.md").write_text(DNA["dna/00-identity.md"] + "- More.\n")
+        (root / "rules/00-identity.md").write_text(PAGES["rules/00-identity.md"] + "- More.\n")
     elif dirty == "staged":
         (root / "protocols/memory.md").write_text("# Other\n")
         git(root, "add", "protocols/memory.md")
@@ -309,7 +309,7 @@ def test_a_commit_that_reads_back_wrong_is_unconfirmed_too(seed, tmp_path, monke
     def lying(repo, *args, **kw):
         result = real(repo, *args, **kw)
         if args[:1] == ("diff-tree",):
-            result.stdout = "meta/purpose.md\0dna/00-identity.md\0"
+            result.stdout = "meta/purpose.md\0rules/00-identity.md\0"
         return result
     monkeypatch.setattr(ids, "run_git", lying)
     with pytest.raises(ids.SeedUidUnconfirmed) as caught:
@@ -335,13 +335,12 @@ def test_the_mcp_server_mints_nothing_and_writes_keep_the_uid(seed, tmp_path, ca
     assert code == 0
     uid = json.loads(out)["bundle_uid"]
     wrote = json.loads(asyncio.run(build_server(root).call_tool("okfy_write", dict(
-        concept_id="notes/a", expect_sha256="absent", content="A fact.",
-        evidence={"kind": "external-source", "ref": "synthetic:test"}, actor="memory-review/1",
-        operation_id=str(uuid.uuid4()))))[0].text)
-    assert wrote["effect"] == "committed"
+        concept_id="notes/a", expect_sha256="absent", actor="claude-code/1.0",
+        content="---\ntype: Memory\ntitle: A\ndescription: A fact.\n---\n\nA fact.\n")))[0].text)
+    assert wrote["channel"] == "direct", wrote
     assert Bundle(root).purpose()["bundle_uid"] == uid
     assert "okf_id" in Bundle(root).get("notes/a").meta
-    for rel, text in DNA.items():
+    for rel, text in PAGES.items():
         assert (root / rel).read_bytes() == text.encode()
 
 

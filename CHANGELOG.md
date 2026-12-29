@@ -5,273 +5,10 @@ their history is not something this file can verify.
 
 ## Unreleased
 
-### A search knows Ukrainian word forms, and can be limited to a folder or a commit
-
-Every search now matches the common noun and adjective endings of a Ukrainian word, a changed vowel or consonant
-(`рік` / `року`) at 0.4 of an exact match, and any apostrophe mark inside it, in the query and in the pages. The rules
-are in the new module `okfy.words`; a word of any other alphabet matches exactly itself, with the same score as
-before. Passages count the same forms.
-
-`okfy_query` takes five optional arguments: `prefix` (one folder of concept IDs, ranked on its own), `exclude_prefix`
-(one folder left out), `commit` (the
-pages of one commit read from git, each checked against its name, instead of the files), `whole_words` (`rc.4`,
-`TASK-123` or a date is one word; a part of a path finds the path, and `5.5` finds `gpt-5.5`) and `excerpt_tokens` (an `excerpt` of the page's description and body around the match, in whole words, with `…` where it was cut). The answer repeats
-`prefix` and `commit`. New refusals: `E_QUERY_PREFIX`, `E_QUERY_COMMIT`, `E_QUERY_SCOPE_WORKSPACE`. See
-[the adapter's README](adapters/mcp/README.md#scope-and-words-of-a-search).
-
-A page whose frontmatter does not parse is found by its text and no longer fails every search of the bundle.
-Repeated searches in one process parse only the pages that changed.
-
-A title or description that is no text (`title: 2026-12-15`, or nothing) no longer fails a search. With `whole_words` a
-query of stopwords alone ("IT") is searched for them.
-
-`okfy_show` (one page) and `okfy_overview` with `listing` take `commit` too, and repeat it.
-
-The index schema is now `okfy-index@3` (`пам'ять` is one token; entries may carry `compounds`), and `words.py` counts
-as retrieval code. An index cache written before is not used until `okfy package` or `okfy index` runs again; until
-then a search builds the index in memory. Recorded evals become stale, as after every change of ranking.
-
-### A memory plan can be published by Git refs as one commit, with a read-only status
-
-`okfy.plan.Plan` applies an ordered list of direct writes, moves, merges and deletes in a private clone, with
-all their checks, and `publish` makes one commit of them under the plan's ID. The caller
-(`okfy.publication.Host`) opens an attempt and stores a compact intent after everything was checked, and
-only then do the branch and the epoch ref `refs/okfy/epoch` move together; files and index follow
-forward. `publication.status` says what became of an attempt without changing anything, and
-`publication.recover` settles a published attempt or fences one that never moved the refs, so a
-late git child cannot publish it. Drafts, staged edits, proposals and later ledger rows are kept;
-mixed refs and other unclear states are held. Pending proposals are never in the commit; they follow it in
-the live ledger. Both calls need only the stored intent: the steps are read from the intent's commit and
-must match its request digest and plan. Only an outstanding attempt is moved; one recorded as settled, diverged or fenced is only
-reported, so a page its owner later put back stays. If git has pruned the commit of an attempt,
-`recover` closes it as not published only when the refs and the branch's complete history prove
-that; a missing commit alone is held. A publication is refused while a merge is in
-progress, and status says `diverged` when a later commit dropped its receipts. Ordinary direct writes
-are unchanged, and the MCP tools stage plans only on a private host connection (below). This replaces the
-unreleased `host` argument of `write_direct` and `evolution.reorganize`; version 1 intents are refused,
-not migrated (settle an open one with the local commit `b47ec0f2` first).
-`scripts/publication-harness.py` interrupts real writers to check this. See [evolutionary memory](docs/evolutionary-memory.md#publishing-by-git-refs-host).
-
-### Other authors in the bundle's repository are safe from a publication, and it from them
-
-`publish` and `recover` hold git's own `.git/index.lock` from before the refs move until the index has followed. Until
-now a person's `git commit` in that moment committed the old index and silently took the published pages and receipts
-back. While another git holds the lock nothing is published, and the plan can be staged again. Pending
-proposals that somebody staged (`git add -A`) no longer refuse every publication: they stay staged after the
-published rows. OKFy's own lock appears whole, with its text in it: a process killed while it made the lock, or a power cut,
-used to be able to leave an empty one that passed for a git's.
-
-A git that is killed leaves `index.lock` or a ref's `.lock`, and until now every publication waited until somebody
-removed it. On Linux `publish` and `recover` now move such a lock to `.git/okfy-dead-locks/` once
-`/proc` shows that its git cannot be alive; nothing is deleted. A lock that a running or stopped git may
-own always stays. On macOS, in a container and on a network file system the lock stays until the owner removes it.
-`reconcile` does the same and names in `locks` what stays, so a host can wait and not have a plan made that cannot be
-published; a `not-published` answer names them too, and `rebase` no longer stops at a dead git's lock. A host that takes the answer of
-`reconcile` field by field has to know `locks`: a Connectome Host needs rc.7. See
-[evolutionary memory](docs/evolutionary-memory.md#publishing-by-git-refs-host).
-
-### A page without a title is refused as an invalid page
-
-A write by path or a plan's write whose `type`, `title` or `description` is no text, or empty, answers `E_DIRECT_INVALID`.
-It was `E_MEMORY_OPERATION`, which says that something other than the page has to be put right.
-
-### A private stdio host can publish through `okfy-mcp`
-
-With `OKFY_PUBLICATION_SCRATCH` set, `okfy_plan_begin` opens a plan, `okfy_write` and `okfy_reorganize` stage
-steps in it by `plan_id`, and `okfy_plan_publish` publishes it by refs only after the client confirmed, on the
-same connection, that it opened an attempt and stored the intent; `okfy_plan_discard` drops it.
-`okfy_publication_status` asks about a stored intent and
-`okfy_publication_recover` settles a stored one, also after a cancelled call or a lost connection.
-No tool there files a proposal: `okfy_propose` is absent and a proposal-only write is refused. Without the variable the tools are unchanged, and
-`--http` refuses it. See [the adapter's README](adapters/mcp/README.md#private-publication-host-stdio).
-
-`okfy_publication_ledger`, on that connection only, says whether the memory ledger is HEAD's
-committed rows plus only complete proposal rows, as lengths and SHA256 without content, and tells
-altered committed rows, invalid rows and a last row without its line end apart. It is read-only. See
-[checking the pending ledger](docs/evolutionary-memory.md#checking-the-pending-ledger).
-
-`okfy_publication_salvage(expected)`, there too, takes such an answer that reports a torn fragment
-and, if HEAD, index and every byte are still the same, saves the fragment as one line at the end of
-`log.md` before it cuts the ledger back to its last line end. Whole rows, altered or invalid rows and
-secret-shaped fragments are refused unchanged. The next memory commit accepts and carries exactly such
-lines; any other uncommitted change of `log.md` still stops it. See
-[salvaging a torn fragment](docs/evolutionary-memory.md#salvaging-a-torn-fragment).
-
-`okfy_publication_reconcile(expected)`, there too, is the one call after an interruption, once `recover`
-has settled any outstanding attempt. A ledger that is only a shorter first part of HEAD's version gets the
-missing bytes back from that HEAD; a torn fragment is salvaged as above. The answer says that the interrupted
-command was not recorded and names the proposal files that HEAD has and the worktree lacks, without restoring
-them. The other tools and their answers are unchanged. See
-[reconciling after an interruption](docs/evolutionary-memory.md#reconciling-after-an-interruption).
-
-`okfy_publication_rebase(epoch, main)`, there too, lets a host publish again after somebody rewrote the
-branch below the last publication: a new epoch takes the place of the one that names the lost commit. Refused while the
-branch has that commit, or when the epoch or HEAD is not what the host names.
-
-On that connection `okfy_plan_begin` and `okfy_plan_publish` answer `E_PUBLICATION_LEDGER_UNREADABLE` instead of
-`E_MEMORY_UNCERTAIN`, with the same five fields and `effect: "uncertain"`, when they stop before the attempt
-only because uncommitted ledger rows cannot be read. Other unclear states keep `E_MEMORY_UNCERTAIN`, and
-ordinary connections are unchanged. See
-[unreadable pending ledger](docs/evolutionary-memory.md#unreadable-pending-ledger).
-
-`review accept`, `review reject`, `dismiss` and `refine` now refuse with `E_MEMORY_LINE`, before they
-change anything, while the uncommitted part of `meta/memory.jsonl` holds an unreadable row. Before, they
-ended a torn row with their own and committed both. A whole last row that lacks only its line end is
-still accepted, and an unreadable row that is already committed does not block them.
-
-### Every verb that commits waits its turn
-
-`refine`, `dismiss`, `stale`, `ledger add`, `dissent add`/`waive`, `eval run`/`verdict` and
-`migrate ids` commit the whole index. They now hold the bundle's review lock from their first read
-to the commit, and refuse with `E_LEDGER_REWRITTEN` before writing anything when
-`meta/memory.jsonl` lacks its committed prefix. Before, one that ran over an interrupted
-publication committed the old pages back and dropped its receipts.
-
-They, review decisions, direct writes and new publications also refuse, with the new
-`E_PUBLICATION_PENDING`, while the index still holds pages from before the last published write.
-That is what restoring only `meta/memory.jsonl` by hand leaves; the ledger refusal used to suggest
-it and now names `publication.recover` first. The new refusal says when not to recover: for an
-attempt that was already settled, or an earlier text staged on purpose.
-
-### `okfy_reorganize` can delete a page
-
-`action: "delete"` removes `source` in one commit, with the same retirement checks as move and
-merge (supersession, evidence references, lexicon, purpose suite, open proposals). An optional
-`destination` names an existing page that replaces it: links to `source` are rewritten to point
-there, and `destination` itself is left as it is (it is not in `bases`). With no `destination`,
-a page that still links to `source` refuses the delete. `destination` is now optional for this
-action only. A memory review uses it to retire a page after the page that replaces it is written.
-
-### `write_origin` takes the trigger `quiet`
-
-A memory review may now say it was started as the quiet idle start: `{kind: "memory-review",
-trigger: "quiet"}` gives the commit subject `memory(quiet): ...`. The other triggers and the
-refusal of any word outside the list are unchanged. The trigger list in `okfy_write`'s
-description names it, which is how a caller can tell that this OKFy takes it.
-
-### okfy_query: each hit says how big its page is and when it was last checked
-
-In bundle mode every `okfy_query` hit now carries `bytes`, the size of its concept file, and
-`verified_at` / `expires` when the page's frontmatter sets them (as UTC timestamps where they
-parse as a date or time, else as written). A reader such as a memory review can tell a long
-or stale page before opening it. The values are read from the page, not the index, so the
-retrieval fingerprint and recorded evals are unchanged; a page that cannot be read adds
-nothing. Workspace results are unchanged.
-
-### `okfy migrate seed-uid`: a bundle made from a shared seed gets its own uid
-
-An installer that unpacks one pinned seed commit for every install had no way to give each
-bundle its own identity: `okfy init` refuses a directory that already holds the seed, and
-`okfy migrate ids` derives `bundle_uid` from the commit that created `meta/purpose.md`, which
-all those bundles share. `okfy migrate seed-uid <bundle>` writes a random uuid4 as `bundle_uid`
-into `meta/purpose.md` and commits that file alone. It prints one line,
-`{"bundle_uid":"…","commit":"…"}`.
-
-It takes a fresh seed only. Before any write it refuses (exit 2) a bundle that is not a
-clean standalone repository with a commit (`E_SEED_UID_STATE`), that already has a
-`bundle_uid` key, valid or not (`E_SEED_UID_PRESENT`), or that has a page with an `okf_id`
-(`E_SEED_UID_NOT_FRESH`). If the line was written and its commit cannot be confirmed, it exits
-3 with `E_SEED_UID_UNCONFIRMED`: that copy may be changed and is not to be used or run again.
-No page gets an `okf_id`, `log.md` is not written, and `okfy migrate ids`, `okfy init` and
-the MCP server are unchanged.
-
-### okfy_write(write_origin=...): the commit subject says which review made the change
-
-`okfy_write` takes an optional structured `write_origin`
-(`{kind: "memory-review", trigger, gap?, seq?}`, a closed list of triggers) for
-path-routed direct writes. The commit subject becomes `memory(cache-ttl): write: <id>` or
-`memory(gap #3): write: <id>`, and `seq` goes into the trailer `Okfy-Review-Seq`. Without
-`write_origin` nothing changes: the same subject, and the same request digest for an
-`operation_id`, so an operation committed before this field replays as before. See
-[evolutionary memory](docs/evolutionary-memory.md).
-
 An audit of v0.29 found three issues in the shipped tool. The three fixes below do not change
 how `okfy query` ranks a single bundle. The contributed retrieval change (the first of the
 contributed subsections below) does: it moves the retrieval code digest (see there), and
 the round-19 subsection moves it a second time.
-
-### Proposal review with a broken direct lane
-
-Explicit proposal filing and owner accept/reject work again when a readable
-`direct` block contains only `types`, even if the lane is invalid. No direct
-writes are enabled. Ambiguous or unreadable policy still stops the queue;
-see [the recovery procedure](docs/evolutionary-memory.md). MCP now reports a
-successful filing even if reading back its review details fails.
-
-### okfy_overview(listing=true): the concepts as they are now
-
-An agent that keeps a standing set of concepts in front of its conversation
-has to know which concepts exist and whether the ones it holds are still the
-same bytes. `index.md` is what `okfy package` last rendered: a concept created
-through the direct lane is not in it until the owner packages again. The
-`type` listing is live but needs the type's name and carries no digest.
-
-- **`okfy_overview(listing=true, type?, max_items=50, offset=0)`** (MCP,
-  bundle only): `{concepts: [{id, type, title, description, sha256}], total,
-  listing_sha256, unreadable}` and `next_offset` while more remain, sorted by
-  id, read from the concept files. Each file is read once; `sha256` is the
-  digest `okfy_show` returns and `okfy_write` expects. `unreadable` names
-  failed concept ids and unenumerated directories (trailing slash). Any
-  unreadable entry means incomplete; empty is not an atomicity guarantee.
-  All symlinks are refused before reading targets. Listing metadata must be
-  UTF-8 strings (type also permits null); missing type defaults to null and
-  missing title/description to "". Unsupported values are unreadable per file.
-  Unhashable YAML mapping keys now raise FrontmatterError, not TypeError.
-  `listing_sha256` covers observed filtered ids/hashes, not the page; equality
-  is not evidence of no intervening changes. Keep identical filters, reject
-  incomplete/changed bounded refreshes and verify selected show digests.
-  Read-only; no index is built. `E_OVERVIEW_LISTING_WORKSPACE`,
-  `E_OVERVIEW_LISTING_SHARD`, `E_OVERVIEW_LISTING_PAGE`.
-- Nothing else changes: without `listing` every `okfy_overview` response is
-  what it was, and `okfy_show`, `okfy_write`, `okfy_fresh`, `okfy_diff`,
-  `okfy_history` and `okfy_changes` are untouched.
-- `adapters/mcp/README.md` now counts the eleven tools the server registers.
-
-### okfy_diff, and who moved the base
-
-Two agents edit one concept minutes apart; the second write is refused
-`E_WRITE_BASE_MOVED` and nothing is lost. To redo its change the refused agent
-had the new `current_sha256` and nothing else: it re-read the whole concept and
-diffed it by eye. Git already holds every version, and since commits name their
-writer it also knows who. Nothing new is recorded; three read paths are added.
-
-- **`E_WRITE_BASE_MOVED` names the mover.** The refusal also carries
-  `changed_by`, `changed_at` and `commit` of the last commit touching the file
-  (the `Okfy-Actor` trailer, else the author), from `okfy.history.last_change`.
-- **`okfy_diff(concept_id, from_sha256)`** (MCP): a unified diff from the
-  committed version whose file sha256 the caller holds to the file now, with
-  `base_commit`, `sha256` (current) and the same `changed_by`/`changed_at`.
-  The base is found by hashing the file's past versions
-  (`okfy.history.version_with_sha256`), so old ledger rows need no new field.
-  `unchanged: true` when the bytes still match; `E_DIFF_BASE_UNKNOWN` when no
-  committed version matches (no git, or bytes never committed);
-  `E_DIFF_WORKSPACE` on a workspace. `okfy_fresh` is unchanged: its map is
-  `{id: state}` by contract, so "what changed" is one `okfy_diff` call away
-  instead of a second value shape.
-- **Multi-concept `okfy_show` carries `frontmatter`**: the YAML between the
-  fences, verbatim, so a reader can tell which fields a concept carries. Not
-  counted against the body budget.
-
-### okfy_history: a concept's ledger rows over MCP
-
-`okfy_history(concept_id, limit=20, proposal?)` returns the rows of
-`meta/memory.jsonl` that name the concept as target, newest first — every
-proposal, accept, reject, dismiss and direct write, with actor, origin, `at`
-and the sha256s the ledger already records. `proposal` narrows to one
-proposal id, so an agent that was answered `channel: "proposal"` can see
-whether the owner accepted or rejected it without asking. Read-only; the
-same filter `okfy changes --target` applies. `E_HISTORY_WORKSPACE` on a
-workspace.
-
-### okfy_changes: the ledger window over MCP
-
-`okfy_changes(since?, until?, actor?, limit=100)` is `okfy changes` as a tool:
-the whole bundle's ledger rows inside `[since, until)`, newest first, with
-`next_since` (the newest `at` returned) to pass back on the next call. An
-agent resuming a long session learns what moved without re-reading the
-overview. Bounds and their refusal (`E_CHANGES_WINDOW`) are the CLI's; every
-row is judged by its own `at`, never by a related event's. Read-only;
-`E_CHANGES_WORKSPACE` on a workspace.
 
 ### Deleted drafts are found across merges and in embedded bundles
 
@@ -297,6 +34,20 @@ pre-consolidation drafts through the same lookup.
   unchanged.
 - `scripts/smoke.sh` has a `NEG embed` step and `scripts/reference-bundle.sh` two merged-history
   checks. Each fails against the previous code.
+
+### Each consolidation run's drafts are read where that run deleted them
+
+Contributed by @vbanas (vsov/okfy#16; issue vsov/okfy#15). `merge-audit`, `schism` and `release-check` share the lookup.
+
+- **A merge group that an update grew is audited.** Before, one commit was used for the whole
+  bundle, so a group holding drafts of two runs read only the last run's drafts and the group
+  was `NOT AUDITED`. Each draft is now read at the parent of the commit that deleted it for its
+  own ledger row; the report header lists every commit used (`state: ok (refs …)`), and the
+  JSON `ref` is `null` when there is more than one (`refs` maps draft → commit).
+- **A later branch that deletes a draft id again does not hide a multi-draft row.** A row's
+  drafts are read at the newest commit that deleted all of them, so a branch that re-extracts
+  only some of them is not read. A re-extraction that deletes all of a row's drafts again and
+  writes no ledger row is read, as before (vsov/okfy#12).
 
 ### Round 23
 

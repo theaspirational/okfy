@@ -42,6 +42,7 @@ reads its default budget from here and contains no selection logic.
 import hashlib
 import os
 import re
+from collections.abc import Container
 from pathlib import Path
 
 from okfy import frontmatter
@@ -102,9 +103,9 @@ def passage_identity(passage_tokens: int) -> dict:
             "retrieval_code_digest": retrieval_code_digest()}
 
 
-def _held(terms: set[str], tokens: list[str]) -> list[str]:
+def _held(terms: set[str], tokens: list[str], folders: Container[str]) -> list[str]:
     """The terms these tokens hold, in any form the ranking counts."""
-    return [t.text for t in matched(sorted(terms), set(tokens))]
+    return [t.text for t in matched(sorted(terms), set(tokens), folders)]
 
 
 def _capture(path: Path) -> bytes:
@@ -250,7 +251,7 @@ def _fitting_prefix(lines: list[str], start: int, end: int, room: int) -> int:
     return lo
 
 
-def _pick(raw: bytes, qset: set[str], full: int, remaining: int) -> _Pick:
+def _pick(raw: bytes, qset: set[str], full: int, remaining: int, folders: Container[str]) -> _Pick:
     try:
         lines, sections, body = _doc(raw)
     except UnicodeDecodeError:
@@ -262,7 +263,7 @@ def _pick(raw: bytes, qset: set[str], full: int, remaining: int) -> _Pick:
     best = None
     for si, sec in enumerate(sections):
         for ui, (s, e) in enumerate(sec["units"]):
-            score = len(_held(qset, tokenize(_extract(lines, s, e))))
+            score = len(_held(qset, tokenize(_extract(lines, s, e)), folders))
             if score and (best is None or score > best[0]):
                 best = (score, si, ui)
     if best is None:
@@ -364,6 +365,7 @@ def select_passages(bundle, text: str, out: dict, *, fp_before: str,
     raw_terms = set(query_terms(text, domain))
     all_terms = set(query_terms(out["expanded_query"], domain))
     lexicon_terms = all_terms - raw_terms
+    folders = bundle.folders()
 
     captured: dict[str, bytes | None] = {}
     kept: list[tuple[str, int, int]] = []
@@ -385,7 +387,7 @@ def select_passages(bundle, text: str, out: dict, *, fp_before: str,
         if raw is None:
             _none(hit, "unreadable")
             continue
-        pick = _pick(raw, all_terms, full, remaining)
+        pick = _pick(raw, all_terms, full, remaining, folders)
         if pick.state is None:
             _none(hit, pick.reason)
             if pick.reason == "budget":
@@ -407,8 +409,8 @@ def select_passages(bundle, text: str, out: dict, *, fp_before: str,
             fragment["spans_sections"] = True
         fragment["extract"] = extract
         hit["fragment"] = fragment
-        hit["passage_terms"] = {"raw": _held(raw_terms, tokens),
-                                "lexicon": _held(lexicon_terms, tokens)}
+        hit["passage_terms"] = {"raw": _held(raw_terms, tokens, folders),
+                                "lexicon": _held(lexicon_terms, tokens, folders)}
     if source_fingerprint(bundle) != fp_before:
         for hit in out["results"]:
             if "fragment" in hit:

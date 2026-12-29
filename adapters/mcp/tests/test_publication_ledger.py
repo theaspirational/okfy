@@ -429,7 +429,7 @@ class SalvageFixture(Fixture):
         call = server.ids
         while True:
             message = json.loads(server.proc.stdout.readline())
-            if message.get("method") == "host/command":
+            if message.get("method") in ("okfy/publication-ready", "okfy/publication-record"):
                 asked = message["params"]
                 self.intent = asked.get("intent")
                 server.line({"id": message["id"], "result": {"stored": True} if self.intent else

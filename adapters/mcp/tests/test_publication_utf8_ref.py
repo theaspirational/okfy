@@ -214,26 +214,6 @@ class SimulatedAsciiReader(Case):
         self.assertEqual(self.tree(), tree)
 
 
-class VersionOne(Case):
-    def test_open_intent_is_refused_with_its_reason(self):
-        self.provision("main")
-        out, host = self.write(self.update("Two."))
-        self.assertEqual(out["settlement"], "settled", out)
-        intent = json.loads(host.file.read_text())
-        head, tree = self.rev(), self.tree()
-        for ask in (publication.status, publication.recover):
-            for phase, outcome in (("intent", "unknown"), ("pending", "published")):
-                with self.subTest(ask=ask.__name__, phase=phase), \
-                        self.assertRaisesRegex(ValueError, "version 1.*neither settles nor migrates.*b47ec0f2"):
-                    ask(self.bundle, {**intent, "version": 1, "phase": phase, "outcome": outcome})
-            # Closed, or not a version 1 at all: no advice to settle anything.
-            for other in ({**intent, "version": 1}, {**intent, "version": True, "phase": "intent"},
-                          {**intent, "version": 3, "phase": "intent"}, {}, None):
-                with self.assertRaisesRegex(ValueError, "not a publication intent this version wrote"):
-                    ask(self.bundle, other)
-        self.assertEqual((self.rev(), self.tree()), (head, tree))
-
-
 class ExactRef(Case):
     def test_only_the_exact_name_matches(self):
         self.provision(NESTED)

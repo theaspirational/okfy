@@ -8,7 +8,7 @@ Ukrainian alphabet; any other word matches itself alone.
 import datetime
 import re
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Container, Iterable
 from functools import lru_cache
 
 # The marks people type inside пам'ять. Between two Ukrainian letters they are
@@ -89,10 +89,12 @@ def is_compound(word: str) -> bool:
     return _SEPARATOR.search(word) is not None
 
 
-def prose_parts(word: str) -> list[str]:
-    """The words of a compound made of letters only (follow-up, Slack/Zulip).
-    None for a version, a numbered ID or a concept path: their parts mean something else."""
-    if not _PROSE.fullmatch(word) or word.startswith(("notes/", "core/", "dna/", "meta/")):
+def prose_parts(word: str, folders: Container[str] = ()) -> list[str]:
+    """The words of a compound made of letters only (follow-up, tea/coffee).
+    None for a version, a numbered ID or a concept path, one that starts with one of the bundle's
+    top `folders`: their parts mean something else."""
+    top, slash, _ = word.partition("/")
+    if not _PROSE.fullmatch(word) or (slash and top in folders):
         return []
     return re.split(r"[-/]", word)
 

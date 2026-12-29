@@ -94,54 +94,41 @@ def digest(data):
     return hashlib.sha256(data).hexdigest() if data is not None else p.ABSENT
 
 
-# Why a memory review that writes was started. The caller states it as a fact of its own; this list is
-# closed here, so a commit subject never carries a word this module did not choose.
-REVIEW_TRIGGERS = ("early", "cache-ttl", "quiet", "context-full", "gap", "manual", "proactive", "unknown")
-REVIEW_SEQ_TRAILER = "Okfy-Review-Seq"
-_ORIGIN_SHAPE = ('write_origin is {"kind": "memory-review", "trigger": one of ' + ", ".join(REVIEW_TRIGGERS)
-                 + '}, with "gap" (a whole number) exactly when the trigger is gap, and optionally '
-                   '"seq": [first, last] of the reviewed source')
+# The caller's own word for why it writes, in the commit subject. Short, lower case and one line, so that
+# a subject stays readable and no caller's text can end it or look like a trailer.
+_LABEL = re.compile(r"(?=.{1,40}\Z)[a-z0-9]+(?:(?:-| #?)[a-z0-9]+)*")
+SPAN_TRAILER = "Okfy-Span"
 
 
 def _whole(value):
     return type(value) is int and 0 <= value <= 2 ** 53 - 1
 
 
-def check_write_origin(origin):
-    """The caller's record of why this operation was made, in its one canonical form, or a refusal.
+def check_label(label, span=None):
+    """`{}`, or the checked `label` and `span` of a write, as they join its request: only what was given.
 
-    Not the ledger's `origin` (`agent-direct`, `revert`): that one names the channel a change came by.
-    This one names the caller's reason and is used for the commit subject (`memory(cache-ttl): ...`,
-    `memory(gap #3): ...`) and, for `seq`, a trailer. Nothing of the refused value is echoed."""
-    if origin is None:
-        return None
-    if not isinstance(origin, dict) or not all(isinstance(key, str) for key in origin) \
-            or set(origin) - {"kind", "trigger", "gap", "seq"} or origin.get("kind") != "memory-review":
-        refuse(_ORIGIN_SHAPE)
-    trigger = origin.get("trigger")
-    if not isinstance(trigger, str) or trigger not in REVIEW_TRIGGERS:
-        refuse(_ORIGIN_SHAPE)
-    out = {"kind": "memory-review", "trigger": trigger}
-    if ("gap" in origin) != (trigger == "gap"):
-        refuse(_ORIGIN_SHAPE)
-    if "gap" in origin:
-        if not _whole(origin["gap"]):
-            refuse(_ORIGIN_SHAPE)
-        out["gap"] = origin["gap"]
-    if "seq" in origin:
-        seq = origin["seq"]
-        if not isinstance(seq, (list, tuple)) or len(seq) != 2 or not all(_whole(n) for n in seq) \
-                or seq[0] > seq[1]:
-            refuse(_ORIGIN_SHAPE)
-        out["seq"] = [seq[0], seq[1]]
+    `label` is not the ledger's `origin` (`agent-direct`, `revert`): that one names the channel a change came
+    by, this one is whatever the caller calls the reason. `span` is the first and last position, in the
+    caller's own source, of what it read before it wrote. OKFy gives neither a meaning."""
+    out = {}
+    if label is not None:
+        if not isinstance(label, str) or not _LABEL.fullmatch(label):
+            refuse("label is one line of up to 40 characters: lower-case words and digits, joined by a hyphen, "
+                   "a space or ` #`, such as `nightly` or `import #3`")
+        out["label"] = label
+    if span is not None:
+        if not isinstance(span, (list, tuple)) or len(span) != 2 or not all(_whole(n) for n in span) \
+                or span[0] > span[1]:
+            refuse("span is [first, last], two whole numbers in order")
+        out["span"] = [span[0], span[1]]
     return out
 
 
-def write_origin_subject(origin):
-    """`memory`, or `memory(<trigger>)` / `memory(gap #N)` for a checked origin."""
-    if not origin:
-        return "memory"
-    return f"memory(gap #{origin['gap']})" if origin["trigger"] == "gap" else f"memory({origin['trigger']})"
+def commit_message(description, operation_id, labels):
+    """The commit message of a direct write, from the checked `labels` of its request."""
+    subject = f"memory({labels['label']})" if "label" in labels else "memory"
+    span = f"\n{SPAN_TRAILER}: {labels['span'][0]}-{labels['span'][1]}" if "span" in labels else ""
+    return f"{subject}: {description}\n\nOkfy-Operation: {operation_id}{span}"
 
 
 def git(bundle, *args):
@@ -264,14 +251,12 @@ class ReceiptConflict(ValueError):
 
 
 def write_request(concept_id, *, base, actor, text=None, patch=None, note="", evidence=None,
-                  write_origin=None):
+                  label=None, span=None):
     """The canonical request a direct write's operation_id is bound to (see `Operation`)."""
-    write_origin = check_write_origin(write_origin)
     return {"write": concept_id, "base": base, "actor": check_actor(actor), "text": text,
             "patch": None if patch is None else p._validate_patch(patch), "note": note,
             "evidence": evidence,
-            # Only when given: a request without a write_origin keeps the digest it had before the field.
-            **({"write_origin": write_origin} if write_origin is not None else {})}
+            **check_label(label, span)}
 
 
 def reorganize_request(*, action, source, bases, actor, destination=None, extract=None):
@@ -294,9 +279,8 @@ class Operation:
         self.request = digest(json.dumps(request, ensure_ascii=True, sort_keys=True,
                                          separators=(",", ":")).encode())
         self.expected = request["bases"] if "bases" in request else {request["write"]: request["base"]}
-        # Present only when the caller gave one (so a request without it has the digest it always had),
-        # and already checked: the subject below is formed from the very record the digest covers.
-        self.write_origin = request.get("write_origin")
+        # Already checked: the commit message is formed from the very record the digest covers.
+        self.labels = {k: request[k] for k in ("label", "span") if k in request}
         marker = bundle.root / ".git"
         if marker.is_symlink() or not marker.is_dir() or (
                 Path(os.fsdecode(git(bundle, "rev-parse", "--show-toplevel").removesuffix(b"\n")))
@@ -475,10 +459,7 @@ class Operation:
                                        "operation": action, "sha256": versions[cid]})
             p.append_log(b, f"direct: {description} by {actor} ({self.id})"
                          + (f" — {' '.join(note.split())}" if note else ""))
-            seq = (self.write_origin or {}).get("seq")
-            p._commit(b, paths, f"{write_origin_subject(self.write_origin)}: {description}\n\nOkfy-Operation: {self.id}"
-                      + (f"\n{REVIEW_SEQ_TRAILER}: {seq[0]}-{seq[1]}" if seq else ""),
-                      actor=actor, scoped=True)
+            p._commit(b, paths, commit_message(description, self.id, self.labels), actor=actor, scoped=True)
             commit = head(b)
             self.result = self.verify(commit)
             if self.result["versions"] != versions or self.result["bases"] != bases:

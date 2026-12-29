@@ -10,12 +10,12 @@ from okfy.validate import LINK_RE, resolve_link
 from okfy.words import compounds
 
 FIELD_WEIGHTS = {"title": 3, "aliases": 3, "tags": 2, "description": 2, "body": 1}
-# @2: entries may carry period_start / period_end (timeline concepts). A cache
+# @2: entries may carry period_start / period_end (dated concepts). A cache
 # written by @1 code would lack them while still looking fresh, so the bump
 # makes such a cache "foreign-schema" and readers rebuild in memory.
-# @3: `пам'ять` is one token and entries may carry `compounds`: a search over an
-# entry of @2 would miss both.
-INDEX_SCHEMA = "okfy-index@3"
+# @3: `пам'ять` is one token, which a search over the tokens of @2 would miss.
+# @4: entries may carry `compounds`, which a search with whole_words over @3 would miss.
+INDEX_SCHEMA = "okfy-index@4"
 PERIOD_FIELDS = ("period_start", "period_end")
 
 

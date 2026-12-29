@@ -12,7 +12,7 @@ left intact wherever the owner has not said otherwise. (The CLI `okfy write` doe
 fall back: for a type the owner did not open it exits 2, `E_DIRECT_LANE`, or
 `E_DIRECT_DISABLED` when the bundle lists none.)
 
-**Opt-in alternative:** [Path-routed agent memory](../../docs/evolutionary-memory.md)
+**Opt-in alternative:** [Path-routed agent memory](../../docs/path-routed-memory.md)
 replaces type routing with owner-configured directory prefixes and exact
 proposal-only concept IDs. It adds committed operation receipts and one tool,
 `okfy_reorganize`. The default tool and result descriptions below describe
@@ -79,7 +79,7 @@ the eleven `okfy_*` tools appear.
 
 | Tool | Kind | What it does |
 | --- | --- | --- |
-| `okfy_query(text, type?, tag?, n=10, expand=true, include_stale=true, max_tokens=4000, passages=false, passage_tokens=1200, prefix?, commit?, whole_words=false, excerpt_tokens=0, exclude_prefix?)` | read | Ranked BM25 search → snippets (id, type, title, description, score) + `expanded_query` + `notes`. `expand` applies deterministic lexicon query expansion (`false` for the raw query); `include_stale` keeps owner-flagged stale concepts visible but marked (bundle mode; a workspace ignores it gracefully). On a workspace, results are federated: role-grouped with binding constraints auto-pulled. Bundle mode (v0.24): `max_tokens` fair-shares hit **descriptions** across one token budget — id+title are never dropped for budget reasons; a hit gets `view` (`full`\|`truncated`, a cut description carries a `"N tokens omitted"` marker) and `matched` (`{terms, via_lexicon?}` — the query's terms, stopwords dropped and lexicon expansion included, found anywhere in the hit, body included; `via_lexicon` is the subset that came from expansion); a hit whose id+title alone does not fit lands in `omitted` (ids only) instead of being rendered. On 0 hits (bundle mode), `empty_reason` is one of `bundle-empty`\|`filtered-out`\|`no-term-matched` and `way_out` says what to do: `okfy_propose(action="gap", query=<the user's words>)`. See "Fair-share output budgets" below. A folder, a commit, whole words and excerpts: see "Scope and words of a search" below. |
+| `okfy_query(text, type?, tag?, n=10, expand=true, include_stale=true, max_tokens=4000, passages=false, passage_tokens=1200, exclude_type?, period_from?, period_to?, sort="relevance", prefix?, exclude_prefix?, commit?, whole_words=false, excerpt_tokens=0)` | read | Ranked BM25 search → snippets (id, type, title, description, score) + `expanded_query` + `notes`. `expand` applies deterministic lexicon query expansion (`false` for the raw query); `include_stale` keeps owner-flagged stale concepts visible but marked (bundle mode; a workspace ignores it gracefully). On a workspace, results are federated: role-grouped with binding constraints auto-pulled. Bundle mode (v0.24): `max_tokens` fair-shares hit **descriptions** across one token budget — id+title are never dropped for budget reasons; a hit gets `view` (`full`\|`truncated`, a cut description carries a `"N tokens omitted"` marker) and `matched` (`{terms, via_lexicon?}` — the query's terms, stopwords dropped and lexicon expansion included, found anywhere in the hit, body included; `via_lexicon` is the subset that came from expansion); a hit whose id+title alone does not fit lands in `omitted` (ids only) instead of being rendered. On 0 hits (bundle mode), `empty_reason` is one of `bundle-empty`\|`filtered-out`\|`no-term-matched` and `way_out` says what to do: `okfy_propose(action="gap", query=<the user's words>)`. See "Fair-share output budgets" below. `exclude_type` (a list) drops whole types from the ranking. A concept may carry `period_start` / `period_end` in its frontmatter: `period_from` / `period_to` (a bare date covers that day; either may be left out) keep the concepts whose period overlaps the window, `sort` is `relevance`, `period` (oldest first) or `period_desc`, and a hit with a period repeats it (`E_QUERY_PERIOD` for a date that does not parse or another sort). Every bundle-mode hit also carries `bytes`, the size of its file, and `verified_at` / `expires` when its frontmatter sets them. A workspace ignores all of these. |
 | `okfy_show(concept_id?, concept_ids?, max_chars=20000, max_tokens=4000, section?, outline=false, commit?)` | read | Fetch one full concept by id. On a workspace, use a namespaced id like `member:glossary/gamma`. `section` (a `## <heading>`, matched case-insensitively) returns only that block. `outline=true` (single `concept_id` only) returns just `sections` — the `## ` headings in order — and `sha256`, no content: ask for the outline first, then the one section you need. Content over `max_chars` is truncated with a marker and the response carries `truncated=true`. The response also carries `sha256` — the concept FILE's bytes (independent of `section`/truncation) — pass it to `okfy_fresh` later in the session. v0.24: pass `concept_ids` (a list, max 10 — more is refused as an error dict naming the limit) instead of `concept_id` to fetch several concepts under **one** fair-shared `max_tokens` body budget — `{concepts: [{id, sha256, view, body, neighbours, neighbours_omitted}], missing: [ids not found], omitted: [ids whose fair share rounded to nothing]}`; `neighbours` (capped at 5, `neighbours_omitted` counts the rest) are the concept's own outgoing links resolved to `{id, description}` only, no bodies. A single-`concept_id` call keeps its old shape, plus the additive `notice` key. See "Fair-share output budgets" below. |
 | `okfy_links(concept_id)` | read | Outgoing links, backlinks and external (any URI scheme) links for a concept (single bundle only). |
 | `okfy_overview(type?, max_items=50, max_chars=20000, shard?, offset=0, listing=false, commit?)` | read | With no `type` and no `shard`: the bundle's `index.md` (or the workspace's member list) as `index` — the exact slice `text[offset:offset+max_chars]` of the newline-normalised text, plus `total_chars` and `sha256` (of `index.md`'s raw bytes); when more text remains the response carries `truncated=true` and `next_offset` (pass it back as `offset`; there is no marker inside the text), and an `offset` past the end is an empty page. A negative or non-integer `offset`, or `max_chars < 1`, is `E_OVERVIEW_PAGE`. If the bundle was packaged `--shard-index` (v0.24), the root is the resident, directory-summary form; read a directory's listing with `shard="<dir>"` (the name as linked, percent-decoded) — same `index` key plus `shard`, same paging, `sha256` of the shard file's bytes, read once per call. Only names the resident index links are served; a shard is never a concept, so `okfy_show` on `index/<dir>` refuses `E_SHOW_IS_SHARD` naming this call. Shard refusals (`{error, message, way_out}`, never a write): `E_OVERVIEW_SHARD_UNKNOWN` (not linked), `E_OVERVIEW_SHARD_PATH` (separator/dot name, symlinked file or `index/`), `E_OVERVIEW_SHARD_MISSING` (linked but absent), `E_OVERVIEW_SHARD_NOT_GENERATED` (no generated-file marker), `E_OVERVIEW_SHARD_FLAT` (flat bundle), `E_OVERVIEW_SHARD_WORKSPACE`, `E_OVERVIEW_SHARD_TYPE` (`shard` with `type`). Or use `okfy_query`/`type` for the full per-concept listing. With `type` (bundle only; a workspace raises): a structured listing `{concepts:[{id,type,title,description}], total}` capped at `max_items`, `total` giving the full count — read from the retrieval index, unaffected by sharding. On a single bundle, a root or shard response also says whether the generated view still matches what `okfy package` recorded (`navigation_fingerprint`): the bytes this response returns, the view re-rendered from the concepts as they are now, and the recorded fingerprint must all agree. `stale: true` with `stale_reason` and `way_out` (run `okfy package`; the index mode is kept) when they do not — after a category-only edit to the plan, or after `index.md` or an `index/` shard was hand-edited, deleted or added — `stale: null` with `stale_reason` when the manifest predates the fingerprint and freshness cannot be told, and no `stale` key when it is fresh. The flag describes the very bytes returned, not a later read of the file. The bytes are returned either way and nothing is written; workspace member lists and `type` listings carry no such key. Read this first — progressive disclosure, never bulk-read concepts. `listing=true` (bundle only) is the live structured listing instead of the packaged text: `{concepts:[{id,type,title,description,sha256}], total, listing_sha256, unreadable}`, sorted by id, read from the concept files as they are now — so a concept created through the direct lane since the last `okfy package` is in it, which `index.md` is not. `sha256` is the file digest `okfy_show` returns; `type` narrows; `max_items` and `offset` (counted in concepts here) page it, with `next_offset` while more remain. `unreadable` names failed concept ids and unenumerated directories (trailing slash; `./` for root). All symlinks are refused without reading their targets: `.md` links use concept ids, other links use a trailing slash. Returned `type` must be a UTF-8 string or null (default null); `title`/`description` must be UTF-8 strings (default `""` when absent). Unsupported metadata is reported per file, not stringified. Any unreadable entry means incomplete, even with a type filter; empty means no detected failures, not an atomic snapshot. `listing_sha256` covers every observed filtered `id` and `sha256`, not the page. Equal hashes mean equal observed sets, not no intervening ABA changes. For bounded refreshes keep filters identical, require no unreadable entries and matching page identities, retry changed scans and verify selected `okfy_show` digests separately. Neither scans nor pages are atomic or fences against concurrent edits. Proposals and drafts are not listed; `meta/` concepts are. Refusals: `E_OVERVIEW_LISTING_WORKSPACE`, `E_OVERVIEW_LISTING_SHARD` (`listing` with `shard`), `E_OVERVIEW_LISTING_PAGE` (`offset < 0` or `max_items < 1`). |
@@ -142,11 +142,12 @@ way_out}`, plus `current_sha256`, `changed_by`, `changed_at` and `commit` on `E_
 
 ## Scope and words of a search
 
-Ukrainian words match by their stem and any apostrophe mark, on every search: `ціну` finds `ціна`, `пам'ять`
-finds `памʼяті`. A changed vowel or consonant (`стіл` / `столу`, `книга` / `книзі`) counts at 0.4 of an exact
-match. The rules are in `okfy.words`, need no dictionary, and leave words of any other alphabet exact.
+A Ukrainian word matches its other forms, on every search: `ціну` finds `ціна`, and `пам'ять` finds `памʼяті`
+whichever apostrophe mark either side typed. A changed vowel or consonant (`стіл` / `столу`, `книга` / `книзі`)
+counts at 0.4 of an exact match. The rules are in `okfy.words`, need no dictionary, and leave a word of any other
+alphabet exact.
 
-`okfy_query` takes five more arguments, all optional, in bundle mode:
+`okfy_query` takes, all optional and in bundle mode:
 
 - `prefix`: one folder of concept IDs (`notes/`), ranked as if it were the whole bundle. `E_QUERY_PREFIX` when it is
   not a folder of IDs.
@@ -155,16 +156,18 @@ match. The rules are in `okfy.words`, need no dictionary, and leave words of any
   branch, and checks each object against its name. A commit or a page of it that is missing or damaged is
   `E_QUERY_COMMIT`, not a shorter result. Not together with `passages`. `okfy_show` with one
   `concept_id`, and `okfy_overview` with `listing=true`, take it in the same way.
-- `whole_words`: a query word with separators is one word. `rc.4` finds `rc.4` and `v0.32.0-rc.4`, not `rc.40` or a page
-  with `rc` and `4`; `0.32.0` finds `v0.32.0`, and `5.5` finds `gpt-5.5`. Of a path, one or several neighbouring
-  components (up to eight) are found too: `docs/setup.md` in `site/docs/setup.md`. `2026-12-15` finds timestamps of that day and pages whose `period_start` or `period_end` is on
-  it. A word of letters only (`follow-up`) also matches by its parts, at 0.4.
-- `excerpt_tokens`: each hit gets `excerpt`, about that many tokens of its description and body around the match, in whole
-  words, with `…` where the text goes on; beside `max_tokens`. No other field of the frontmatter is shown.
+- `whole_words`: a query word with separators is one word. `rc.4` finds `rc.4` and `v0.32.0-rc.4`, not `rc.40` or a
+  page with `rc` and `4`; `0.32.0` finds `v0.32.0`, and `5.5` finds `gpt-5.5`. Of a path, one or several neighbouring
+  components (up to eight) are found too: `docs/setup.md` in `site/docs/setup.md`. `2026-12-15` finds timestamps of
+  that day and pages whose `period_start` or `period_end` is on it. A word of letters only (`follow-up`) also matches
+  by its parts, at 0.4.
+- `excerpt_tokens`: each hit gets `excerpt`, about that many tokens of its description and body around the match, in
+  whole words, with `…` where the text goes on; beside `max_tokens`. No other field of the frontmatter is shown.
 
 The answer repeats `prefix` (with its `/`) and `commit`. An older adapter ignores arguments it does not know, so a
-client that depends on them checks that the answer has them. A workspace refuses `prefix`, `exclude_prefix` and `commit` (`E_QUERY_SCOPE_WORKSPACE`).
-A page whose frontmatter does not parse is found by its text; it no longer fails the whole search.
+client that depends on them checks that the answer has them. A workspace refuses `prefix`, `exclude_prefix` and
+`commit` (`E_QUERY_SCOPE_WORKSPACE`). A page whose frontmatter does not parse is found by its text; it no longer
+fails the whole search.
 
 ## Fair-share output budgets (v0.24)
 
@@ -252,16 +255,17 @@ single bundle — point the server at that member bundle's path for those
 For one program that starts `okfy-mcp serve` itself and can store a small record durably. Do not
 set this for a connection whose tool list goes to a model unfiltered. With
 `OKFY_PUBLICATION_SCRATCH=<existing directory, absolute, outside the bundle, yours, mode 0700>` in the
-server's environment, direct changes are staged as plans, [published by Git refs](../../docs/evolutionary-memory.md#publishing-by-git-refs-host)
+server's environment, direct changes are staged as plans, [published by Git refs](../../docs/published-plans.md)
 as one commit each, and never committed in place. An unusable value, or `--http`, refuses to start.
 
-- `okfy_plan_begin(plan_id, actor, write_origin?)` opens the connection's one plan: a private clone of the
-  committed branch. `plan_id` is a fresh lowercase UUID. The answer has `ref`, `old` and `core`, every page under
-  `core/` as `{path, sha256, content}`. If the server was killed, use the same directory next time: `begin`
+- `okfy_plan_begin(plan_id, actor, label?, span?, watch?)` opens the connection's one plan: a private clone of the
+  committed branch. `plan_id` is a fresh lowercase UUID. `label` and `span` are those of `okfy_write`, for the
+  plan's one commit. `watch` names folders of concept IDs (`["notes/"]`); the answer has `ref`, `old` and `watched`, every
+  page of those folders as `{path, sha256, content}`. If the server was killed, use the same directory next time: `begin`
   removes a clone that is proved to be a dead one of this bundle.
 - `okfy_write` and `okfy_reorganize` list an optional `plan_id` and need it here; without it every call is
   refused. `operation_id` is the step's own fresh UUID. The answer is `effect: "staged"` (or `"no-op"`),
-  `persisted: false`, with `step`, `request`, `bases`, `versions` and the staged `core`. **Staged is not
+  `persisted: false`, with `step`, `request`, `bases`, `versions` and the staged `watched`. **Staged is not
   published.** `okfy_show` and `okfy_links` with `plan_id` read the staged pages, without it the live ones.
 - `okfy_plan_publish(plan_id, steps)` publishes the whole plan or nothing. `steps` is every step's
   `operation_id` in order, no-ops included. The plan is closed afterwards, whatever the answer is.
@@ -273,36 +277,35 @@ as one commit each, and never committed in place. An unusable value, or `--http`
 - The optional [usage journal](#usage-journal-v024-opt-in) does not cover plans: no call with a `plan_id`, and none of
   the `okfy_plan_*` and `okfy_publication_*` tools, writes a row, with `--journal` or without. Other reads on this
   connection are journaled as usual. A plan neither needs the journal nor is recovered from it.
-- During `okfy_plan_publish` the server sends requests on the same connection, method `host/command`. First
-  `{"command": "okfy/publication-ready", "ready": {version, plan_id, ref, old, new, request, steps, core}}`: the
+- During `okfy_plan_publish` the server sends two requests of its own on the same connection, so the client has
+  to handle those methods. First `okfy/publication-ready` with
+  `{"ready": {version, plan_id, ref, old, new, request, steps, watched}}`: the
   writer lock is held, everything was checked and the commit exists, but nothing names it. Open a durable
   attempt now, not earlier, and answer `{"attempt": "<fresh lowercase UUID>"}`. Without this request nothing
   of the plan was or can be published.
-- Then `{"command": "okfy/publication-record", "intent": {...}}`. Store the intent under its `attempt`, then
+- Then `okfy/publication-record` with `{"intent": {...}}`. Store the intent under its `attempt`, then
   answer `{"stored": true}`. For either request an error, any other result, no answer in 30 seconds or
   end of input stops the publication before any ref moves (`E_PUBLICATION_READY`, `E_PUBLICATION_INTENT`).
   A later answer is ignored.
 - `E_PUBLICATION_LEDGER_UNREADABLE` (`effect: "uncertain"`) from `okfy_plan_begin` or `okfy_plan_publish` means that it stopped
   before those requests, because uncommitted rows of `meta/memory.jsonl` cannot be read and nothing else was found
   in the way. Call `okfy_publication_ledger` next. Every other unclear state is still `E_MEMORY_UNCERTAIN`;
-  see [the exact rule](../../docs/evolutionary-memory.md#unreadable-pending-ledger).
+  see [the exact rule](../../docs/published-plans.md#unreadable-pending-ledger).
 - A second record request carries the outcome. Refusing it does not undo anything: the tool result
   says `recorded: false`, and its `intent` is the one to store.
 - Server request ids start at 0 and are independent of the client's ids.
 - `okfy_publication_recover(intent)` returns `okfy.publication.recover(bundle, intent)` as it is,
   without a record request; `okfy_publication_status(intent)` returns `okfy.publication.status` and changes
-  nothing. Both are listed on this connection only. Intents of version 1 are refused, not migrated.
-  Settle an open one before upgrading, with the local OKFy commit `b47ec0f2`
-  ([why that one](../../docs/evolutionary-memory.md#publishing-by-git-refs-host)).
+  nothing. Both are listed on this connection only.
 - `okfy_publication_ledger()` says whether the uncommitted end of `meta/memory.jsonl` is only
   complete pending proposal rows. It takes no arguments, changes nothing, returns lengths and
   SHA256 without content, and is listed on this connection only. The answer is
-  [`okfy.publication.ledger_state`](../../docs/evolutionary-memory.md#checking-the-pending-ledger).
+  [`okfy.publication.ledger_state`](../../docs/published-plans.md#checking-the-pending-ledger).
   Treat an answer without `state` as `unknown`.
 - `okfy_publication_salvage(expected)` moves the torn last fragment such an answer reported (`torn`,
   kind `fragment`) into `log.md` and cuts it from the ledger. Pass that answer complete and unchanged.
   Listed on this connection only; no record request. The answer is
-  [`okfy.publication.salvage`](../../docs/evolutionary-memory.md#salvaging-a-torn-fragment).
+  [`okfy.publication.salvage`](../../docs/published-plans.md#salvaging-a-torn-fragment).
   After a lost answer, repeat with the same `expected`.
 - `okfy_publication_reconcile(expected)` is for a host that starts again after an interruption. First
   `okfy_publication_recover` every outstanding intent, then ask `okfy_publication_ledger`, then pass its
@@ -310,7 +313,7 @@ as one commit each, and never committed in place. An unusable value, or `--http`
   a torn fragment, and names what was not recorded, with the paths of proposal files that are missing from
   the worktree. It restores none, so a decision about one cannot simply be repeated, and it cannot name a
   proposal that was never committed. Listed on this connection only; no record request. The answer is
-  [`okfy.publication.reconcile`](../../docs/evolutionary-memory.md#reconciling-after-an-interruption).
+  [`okfy.publication.reconcile`](../../docs/published-plans.md#reconciling-after-an-interruption).
 - `okfy_publication_rebase(epoch, main)` is for a branch whose history was rewritten below the last publication, or
   that is an older copy: every plan is refused then, because the epoch names a commit the branch lacks. Once
   no attempt is outstanding the host names the object ID of `refs/okfy/epoch` and HEAD as it saw them, and the

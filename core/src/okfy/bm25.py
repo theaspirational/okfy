@@ -1,7 +1,7 @@
 """Own Okapi BM25 — no embeddings, no deps (ADR-0001, ADR-0004)."""
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Container, Iterable
 from typing import NamedTuple
 
 from okfy.words import alternates, is_compound, is_ukrainian, prose_parts, stem, without_apostrophes, words
@@ -48,14 +48,16 @@ class Term(NamedTuple):
     near: tuple[str, ...]    # its spelling alternations, or the parts of a compound
 
 
-def match_terms(terms: Iterable[str], vocabulary: Iterable[str]) -> list[Term]:
+def match_terms(terms: Iterable[str], vocabulary: Iterable[str],
+                folders: Container[str] = ()) -> list[Term]:
     """`terms` against `vocabulary` (the words of the pages searched). Only a
     Ukrainian word has forms (okfy.words); any other term matches itself alone.
-    Several forms of one Ukrainian word in the query are one term."""
+    Several forms of one Ukrainian word in the query are one term. `folders`: the
+    bundle's top folders of concept IDs, which no word made of parts starts with."""
     by_stem: dict[str, list[str]] = {}
     by_guess: dict[str, list[str]] = {}
     terms = list(terms)
-    if any(is_ukrainian(w) for t in terms for w in (t, *prose_parts(t))):
+    if any(is_ukrainian(w) for t in terms for w in (t, *prose_parts(t, folders))):
         for w in vocabulary:
             if is_ukrainian(w):
                 by_stem.setdefault(stem(w), []).append(w)
@@ -72,7 +74,7 @@ def match_terms(terms: Iterable[str], vocabulary: Iterable[str]) -> list[Term]:
             if stem(t) in stems:
                 continue
             stems.add(stem(t))
-        near = [w for p in prose_parts(t) if p not in STOPWORDS for w in forms(p)]
+        near = [w for p in prose_parts(t, folders) if p not in STOPWORDS for w in forms(p)]
         near += [w for guess in alternates(t) for w in by_stem.get(guess, [])]
         near += by_guess.get(stem(t), [])
         out.append(Term(t, tuple(forms(t)), tuple(dict.fromkeys(near))))
@@ -82,10 +84,10 @@ def match_terms(terms: Iterable[str], vocabulary: Iterable[str]) -> list[Term]:
             for t in out]
 
 
-def matched(terms: Iterable[str], vocabulary: set[str]) -> list[Term]:
+def matched(terms: Iterable[str], vocabulary: set[str], folders: Container[str] = ()) -> list[Term]:
     """The terms that `vocabulary` (one page's words) holds, with only the words it holds."""
     found = (t._replace(exact=tuple(w for w in t.exact if w in vocabulary))
-             for t in match_terms(terms, vocabulary))
+             for t in match_terms(terms, vocabulary, folders))
     return [t for t in found if t.exact or any(w in vocabulary for w in t.near)]
 
 
@@ -127,14 +129,15 @@ class BM25:
                 out[i] = f
         return out
 
-    def search(self, query_tokens: list[str], n: int = 10) -> list[tuple[int, float]]:
+    def search(self, query_tokens: list[str], n: int = 10,
+               folders: Container[str] = ()) -> list[tuple[int, float]]:
         scores = [0.0] * self.N
         norm = [self.k1 * (1 - self.b + self.b * length / (self.avgdl or 1.0)) for length in self.doc_len]
 
         def gain(f: int, i: int) -> float:
             return f * (self.k1 + 1) / (f + norm[i])
 
-        for term in match_terms(query_tokens, self.df):
+        for term in match_terms(query_tokens, self.df, folders):
             exact, near = self._counts(term.exact), self._counts(term.near)
             if is_compound(term.text):
                 # Its parts count only where the compound is not written whole, are rated by

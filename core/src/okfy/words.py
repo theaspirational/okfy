@@ -7,7 +7,8 @@ Ukrainian alphabet; any other word matches itself alone.
 """
 import datetime
 import re
-from collections.abc import Container
+import unicodedata
+from collections.abc import Container, Iterable
 from functools import lru_cache
 
 # The marks people type inside пам'ять. Between two Ukrainian letters they are
@@ -139,3 +140,93 @@ def compounds(text: str) -> list[str]:
     """Every compound a page's text can be found by, one entry per occurrence."""
     text = without_apostrophes(text or "")
     return [f for m in _COMPOUND.finditer(text) for f in sorted(_compound_forms(m.group(0), text, m.start()))]
+
+
+# ---------------------------------------------------------------- excerpts
+def excerpt(text: str, direct: Iterable[str], near: Iterable[str], tokens: int) -> str:
+    """At most about `tokens` tokens of `text` around the first of `direct`
+    in it, else around the first of `near`, else its beginning."""
+    direct, near = set(direct), set(near)
+    wanted = direct | near
+    # Same length as `text`, so that positions hold.
+    plain = _APOSTROPHE.sub("ʼ", text)
+    found = None
+    for m in _WORD.finditer(plain):
+        low = without_apostrophes(m.group(0)).lower()
+        # Every form of a word is a piece of it: the forms of a long path are many, and most words have none that is asked for.
+        if not any(w in low for w in wanted):
+            continue
+        spots = [(m.span(), {low})]
+        if is_compound(low):
+            spots = [(m.span(), _compound_forms(m.group(0), plain, m.start()))]
+            spots += [((m.start() + p.start(), m.start() + p.end()), {without_apostrophes(p.group(0)).lower()})
+                      for p in re.finditer(r"[^\W_]+", m.group(0))]
+        for span, forms in spots:
+            if forms & direct:
+                return _around(text, _asked(m, span, forms & direct), tokens)
+            if found is None and forms & near:
+                found = _asked(m, span, forms & near)
+    return _around(text, found or (0, 0), tokens)
+
+
+def _asked(word: re.Match, span: tuple[int, int], forms: set[str]) -> tuple[int, int]:
+    """Where in a compound the form stands: a long path is shown around the component that was asked for."""
+    if span != word.span():
+        return span
+    low = word.group(0).lower()
+    at, form = min(((low.find(f), f) for f in forms if f in low), default=(0, low))
+    return word.start() + at, word.start() + at + len(form)
+
+
+CUT = "…"
+# Text without a space this near its cut is cut where the room ends.
+_EDGE = 40
+
+
+def _spaceless(char: str) -> bool:
+    """Of a script that writes no spaces to cut at: Chinese and Japanese, Thai, Lao, Burmese and Khmer."""
+    return unicodedata.east_asian_width(char) in "WF" or "\u0e00" <= char <= "\u0eff" or "\u1000" <= char <= "\u109f" or "\u1780" <= char <= "\u17ff"
+
+
+def _cost(text: str) -> int:
+    """In quarters of a token, with no tokenizer at hand: about four letters of English make one, and two of any other script."""
+    return sum(1 if c < "\x80" else 2 for c in text)
+
+
+def _around(text: str, span: tuple[int, int], tokens: int) -> str:
+    """The text around `span` that `tokens` have room for, in whole words, with CUT where it goes on."""
+    text, before = text.rstrip(), len(text) - len(text.lstrip())
+    room = 4 * tokens
+    if len(text) <= room and _cost(text) <= room:
+        return text[before:]
+    room -= 2 * _cost(CUT + " ")
+    if room <= 0:
+        return ""
+    start, end = max(before, min(span[0], len(text))), min(span[1], len(text))
+    # The match itself first, whole only if there is room; then half of the rest before it, and what is left after it.
+    end, room = _reach(text, start, end, room)
+    at, spare = _back(text, before, start, room // 2)
+    to, spare = _reach(text, end, len(text), room - room // 2 + spare)
+    at, _ = _back(text, before, at, spare)
+    if at > before and not _spaceless(text[at]):
+        at = next((i + 1 for i in range(at - 1, min(start, at + _EDGE)) if text[i].isspace()),
+                  start if start - at <= _EDGE else at)
+    if to < len(text) and not _spaceless(text[to]):
+        to = next((i for i in range(to, max(end, to - _EDGE) - 1, -1) if text[i].isspace()),
+                  end if start < end < to <= end + _EDGE else to)
+    return (CUT + " " if at > before else "") + text[at:to].strip() + (" " + CUT if to < len(text) else "")
+
+
+def _reach(text: str, at: int, limit: int, room: int) -> tuple[int, int]:
+    """How far forward from `at` the room goes, and what is left of it."""
+    while at < limit and room >= _cost(text[at]):
+        room -= _cost(text[at])
+        at += 1
+    return at, room
+
+
+def _back(text: str, limit: int, at: int, room: int) -> tuple[int, int]:
+    while at > limit and room >= _cost(text[at - 1]):
+        at -= 1
+        room -= _cost(text[at])
+    return at, room

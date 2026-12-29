@@ -1,5 +1,6 @@
 """okfy_query finds Ukrainian word forms, searches one folder or one commit,
-and reads `rc.4` as one word on request."""
+reads `rc.4` as one word on request, and quotes the page around the match."""
+import time
 import hashlib
 import json
 import math
@@ -12,7 +13,7 @@ from okfy import frontmatter, index
 from okfy.bm25 import BM25, NEAR_WEIGHT, STOPWORDS, query_terms, tokenize
 from okfy.bundle import Bundle, CommittedBundle
 from okfy.query import query
-from okfy.words import compounds, stem
+from okfy.words import compounds, excerpt, stem
 from okfy_mcp import handlers
 from okfy_mcp.resolve import Target
 from okfy_mcp.server import build_server
@@ -220,10 +221,11 @@ def test_commit_searches_that_version_and_nothing_else(root):
     bodies(root, a="draft", c="garden draft")
     git(root, "add", "notes/c.md")
     b = Bundle(root)
-    for version, body in ((v1, "gone"), (v2, None)):
-        out = query(b, "garden", commit=version)
+    for version, word, body in ((v1, "first", "gone"), (v2, "second", None)):
+        out = query(b, "garden", commit=version, excerpt_tokens=200)
         assert out["commit"] == version
         assert [h["id"] for h in out["results"]] == ["notes/a"]
+        assert out["results"][0]["excerpt"] == f"{word} garden"
         assert out["results"][0]["bytes"] == int(git(root, "cat-file", "-s", f"{version}:notes/a.md"))
         assert [h["id"] for h in query(b, "gone", commit=version)["results"]] == (["notes/b"] if body else [])
     assert ids(root, "draft") == ["a", "c"]
@@ -252,7 +254,7 @@ def test_a_commit_that_cannot_be_read_whole_is_refused_not_answered(root):
     assert [h["id"] for h in handlers.h_query(t, "garden", commit=v1)["results"]] == ["notes/a"]
 
 
-# ------------------------------------------------------------ pages
+# ------------------------------------------------------------ pages and excerpts
 def test_a_page_that_does_not_parse_is_found_by_its_text_and_hides_no_other(root):
     bodies(root, good="garden")
     write(root, {"notes/bare": "garden without frontmatter", "notes/broken": "---\ntitle: [\n---\ngarden",
@@ -263,6 +265,43 @@ def test_a_page_that_does_not_parse_is_found_by_its_text_and_hides_no_other(root
         assert sorted(ids(root, "garden", **more)) == ["bare", "broken", "bytes", "good", "shape"]
 
 
+def test_excerpt_is_the_page_around_the_match(root):
+    text = "notorchid x " * 70 + "left Orchid right " + "petals " * 80
+    assert excerpt(text, ["orchid"], [], 10) == "… x left Orchid right petals …"
+    assert excerpt("short\n", ["none"], [], 10) == "short"
+    assert excerpt("one two three four five", ["none"], [], 4) == "one two …"
+    assert excerpt("one two three four five", ["five"], [], 5) == "… four five"
+    assert excerpt(text, ["orchid"], [], 0) == ""
+    # An exact match before a guess.
+    assert "стіл" in excerpt("столу " * 30 + "стіл " + "x " * 60, ["стіл"], ["столу"], 20)
+    bodies(root, a=text)
+    hit = query(Bundle(root), "orchid", excerpt_tokens=10)["results"][0]
+    assert hit["excerpt"] == "… x left Orchid right petals …"
+    assert "excerpt" not in query(Bundle(root), "orchid")["results"][0]
+
+
+def test_an_excerpt_shows_the_description_and_the_body_and_no_other_field(root):
+    write(root, {"notes/a": page(title="Orchid house", description="Where the vases stand", body="On the shelf. " * 100,
+                                 period_start="2026-12-27T15:17:08Z", lead_chars=1304, ref="'orchid'"),
+                 "notes/broken": "---\ntitle: [\n---\norchid"})
+    hits = {h["id"]: h["excerpt"] for h in query(Bundle(root), "orchid", excerpt_tokens=20)["results"]}
+    assert hits["notes/a"].startswith("Where the vases stand\n\nOn the shelf. ") and hits["notes/a"].endswith(" …")
+    assert hits["notes/broken"] == "---\ntitle: [\n---\norchid"
+
+
+@pytest.mark.parametrize("text", ["word " * 400, "слово " * 400, "見" * 900, "https://example.invalid/" + "a" * 2000, "a  \n b\n\n" * 300],
+                         ids=["english", "ukrainian", "no-spaces", "url", "short-lines"])
+def test_an_excerpt_keeps_to_its_room_in_whole_words_with_a_mark_where_it_was_cut(text):
+    words = set(text.split())
+    for at in ("word", "слово", "example", "b"):
+        for tokens in range(1, 60):
+            got = excerpt("start " + text + " end", [at], [], tokens)
+            assert sum(1 if c < "\x80" else 2 for c in got) <= 4 * tokens
+            assert got == "" or got.endswith(" …")
+            if tokens > 5 and len(text.split()[0]) < 9:  # room for the word that was found
+                assert set(got.replace("…", "").split()) <= words | {"start"}
+
+
 @pytest.mark.anyio
 async def test_the_tool_offers_the_new_arguments_and_all_are_optional(root):
     write(root, {"notes/a": page(body="Пам’ять rc.4"), "core/b": page(body="пам'ять")})
@@ -270,9 +309,9 @@ async def test_the_tool_offers_the_new_arguments_and_all_are_optional(root):
     server = build_server(root)
     tool = next(t for t in await server.list_tools() if t.name == "okfy_query")
     assert tool.inputSchema["required"] == ["text"]
-    assert {"prefix", "commit", "whole_words"} <= tool.inputSchema["properties"].keys()
+    assert {"prefix", "commit", "whole_words", "excerpt_tokens"} <= tool.inputSchema["properties"].keys()
     answer = await server.call_tool("okfy_query", {"text": "пам'яттю rc.4", "prefix": "notes/", "commit": v,
-                                                    "whole_words": True})
+                                                    "whole_words": True, "excerpt_tokens": 100})
     out = json.loads(answer[0].text)
     assert [h["id"] for h in out["results"]] == ["notes/a"]
     assert (out["prefix"], out["commit"]) == ("notes/", v)
@@ -354,3 +393,19 @@ def test_a_page_and_the_listing_can_be_read_at_a_commit_too(root):
         assert "error" in handlers.safe_call(call)
 
 
+def test_an_excerpt_of_a_script_without_spaces_or_of_a_long_path_holds_what_was_asked_for():
+    text = "検索は言葉を比べる。" * 40
+    assert len(excerpt(text, [], [], 20)) > 30
+    assert len(excerpt(text + " 結論 " + text, ["結論"], [], 20)) > 30
+    assert len(excerpt("x" * 500, [], [], 5)) > 10
+    path = "проєкти/" * 30 + "звіт/підсумок.md"
+    for tokens in (15, 40, 100):
+        assert "підсумок.md" in excerpt("Дивись " + path + " і далі. " * 40, ["підсумок.md"], [], tokens)
+
+
+def test_an_excerpt_of_a_large_page_of_paths_is_quick():
+    page = " ".join(f"src/part{i}/deep/er/file-{i}.test.ts" for i in range(8000)) + " orchid"
+    start = time.monotonic()
+    for _ in range(20):
+        assert "orchid" in excerpt(page, ["orchid"], [], 50)
+    assert time.monotonic() - start < 5

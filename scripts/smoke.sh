@@ -963,4 +963,19 @@ assert found("rc.7", whole_words=True) == []          # NEG
 PY
 echo "SMOKE NEG whole words: PASS"
 
+step "okfy_query excerpt_tokens: the text around the match, within its budget"
+python - "$NR" <<'PY' || fail "the excerpt missed the match, ran over its budget or showed a field"
+import sys
+from pathlib import Path
+from okfy.bundle import Bundle
+from okfy.query import query
+root = Path(sys.argv[1])
+(root / "notes/long.md").write_text("---\ntype: Note\ntitle: d\ndescription: d\nowner: vanna\n---\n\n"
+                                    + "word " * 300 + "The vanna exposure. " + "word " * 300)
+hit, = query(Bundle(root), "vanna", excerpt_tokens=12)["results"]
+assert "The vanna exposure." in hit["excerpt"] and len(hit["excerpt"]) <= 48, hit
+assert hit["excerpt"].startswith("… ") and hit["excerpt"].endswith(" …") and "owner" not in hit["excerpt"], hit
+assert "excerpt" not in query(Bundle(root), "vanna")["results"][0]
+PY
+
 printf '\nSMOKE OK\n'

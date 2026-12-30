@@ -1501,12 +1501,12 @@ def _refuse_scan(label: str, strings: list[str], body: str = "") -> None:
     it is persisted — a proposal (`_gate`) or a direct write (`write_direct`).
     One function so the two lanes cannot scan differently. A finding in `body`
     (one of `strings`) is named by its line there, which the writer can count;
-    any other by its line among all the scanned values."""
+    any other, a phrase that only shows with wrapped lines joined included, by its line among all the scanned values."""
     from okfy import secrets
-    from okfy.injection import scan_values
+    from okfy.injection import scan_text, scan_values
     found = scan_values(label, strings)
     if found:
-        in_body = scan_values(label, [body])
+        in_body = scan_text(label, body or "")
         f = (in_body or found)[0]
         raise ValueError(
             f"{E_INJECTION}: {len(found)} injection finding(s) — {f.rule} at line "
@@ -1515,7 +1515,7 @@ def _refuse_scan(label: str, strings: list[str], body: str = "") -> None:
 
     secret_found = secrets.scan_values(strings)
     if secret_found:
-        in_body = secrets.scan_values([body])
+        in_body = secrets.scan(body or "")
         rule, line = (in_body or secret_found)[0]
         raise ValueError(
             f"{E_SECRET}: {len(secret_found)} secret-shaped value(s) — rule {rule} "

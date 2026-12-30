@@ -608,6 +608,12 @@ A concept id is its path, so it changes when a page moves. Two frontmatter keys 
 New codes: `W_BUNDLE_UID_MISSING`, `W_OKF_ID_MISSING`, `E_BUNDLE_UID`, `E_OKF_ID`,
 `E_OKF_ID_DUPLICATE`, `E_MANIFEST_DIGEST`.
 
+### A refused text is named by its line in the body
+
+`E_PROPOSAL_INJECTION` and `E_PROPOSAL_SECRET` say `at line N of the body` where the body is at fault. Before, the line
+was counted through every scanned frontmatter value first, the ones OKFy adds itself included, so no writer could find it.
+A finding in another field keeps its old number.
+
 ### Direct-write lane: types the owner opens are written without review
 
 Contributed by @theaspirational (vsov/okfy#6).

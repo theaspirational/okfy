@@ -1496,26 +1496,30 @@ def _check_proposal_sources(bundle: Bundle, meta: dict) -> str | None:
     return "checked"
 
 
-def _refuse_scan(label: str, strings: list[str]) -> None:
+def _refuse_scan(label: str, strings: list[str], body: str = "") -> None:
     """The injection and secret scans every agent-written text passes before
     it is persisted — a proposal (`_gate`) or a direct write (`write_direct`).
-    One function so the two lanes cannot scan differently."""
+    One function so the two lanes cannot scan differently. A finding in `body`
+    (one of `strings`) is named by its line there, which the writer can count;
+    any other, a phrase that only shows with wrapped lines joined included, by its line among all the scanned values."""
     from okfy import secrets
-    from okfy.injection import scan_values
+    from okfy.injection import scan_text, scan_values
     found = scan_values(label, strings)
     if found:
-        f = found[0]
+        in_body = scan_text(label, body or "")
+        f = (in_body or found)[0]
         raise ValueError(
             f"{E_INJECTION}: {len(found)} injection finding(s) — {f.rule} at line "
-            f"{f.line}: {f.excerpt}. Agent-written memory is refused, not filed; "
+            f"{f.line}{' of the body' if in_body else ''}: {f.excerpt}. Agent-written memory is refused, not filed; "
             "if the text is legitimate the owner can write it with `okfy refine`")
 
     secret_found = secrets.scan_values(strings)
     if secret_found:
-        rule, line = secret_found[0]
+        in_body = secrets.scan(body or "")
+        rule, line = (in_body or secret_found)[0]
         raise ValueError(
             f"{E_SECRET}: {len(secret_found)} secret-shaped value(s) — rule {rule} "
-            f"at line {line}. Memory is committed to git and re-sent every turn; "
+            f"at line {line}{' of the body' if in_body else ''}. Memory is committed to git and re-sent every turn; "
             "remove the value and refer to where it lives (env var name, vault "
             "path), then propose again")
 
@@ -1545,7 +1549,7 @@ def _gate(bundle: Bundle, meta: dict, body: str, target, action: str, reopen,
                                     reopen=reopen, distinct_from=distinct_from,
                                     reverts=reverts, target=target, new_id=new_id,
                                     patch_hunks=hunks)
-    _refuse_scan(label, strings)
+    _refuse_scan(label, strings, body)
 
     events, problems = memory.events(bundle)
     if problems:
@@ -2680,7 +2684,7 @@ def check_new_type(bundle, meta):
 def validate_direct_document(bundle, concept_id, path, meta, body, note, hunks, archetype):
     propose_instead = "file a proposal instead (okfy propose / okfy_propose)"
     _refuse_scan(concept_id, _collect_scan_strings(
-        meta, body, note=note, target=concept_id, patch_hunks=hunks))
+        meta, body, note=note, target=concept_id, patch_hunks=hunks), body)
     _check_proposal_sources(bundle, meta)
     if callable(archetype):
         archetype = archetype()

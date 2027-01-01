@@ -60,5 +60,5 @@ def repair_links(bundle: Bundle, apply: bool = True) -> dict:
             body = body.replace(f"({d['raw']})", f"(/{target}.md{anchor})", 1)
             rewritten.append({**d, "target": target, "how": how})
         if apply and body != c.body:
-            c.path.write_text(frontmatter.serialize(c.meta, body), encoding="utf-8")
+            c.path.write_text(frontmatter.serialize(c.meta, body), encoding="utf-8", newline="\n")
     return {"rewritten": rewritten, "ambiguous": ambiguous, "unresolved": unresolved}

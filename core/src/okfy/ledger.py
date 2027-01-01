@@ -356,7 +356,7 @@ def add_row(bundle: Bundle, run_id: str, segment: str, inputs, prompt_version: s
     _refuse_if_ledger_rewritten(bundle, LEDGER)
     path = ledger_path(bundle)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
+    with path.open("a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
     _commit(bundle, [LEDGER], f"ledger: {run_id} {segment}")
     return row

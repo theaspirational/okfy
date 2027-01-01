@@ -149,7 +149,7 @@ def save_index(bundle: Bundle, idx: dict) -> None:
     without updating the manifest is simply refused."""
     p = index_path(bundle)
     p.parent.mkdir(exist_ok=True)
-    p.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8")
+    p.write_text(json.dumps(idx, ensure_ascii=False), encoding="utf-8", newline="\n")
     mp = bundle.root / "meta" / "package.json"
     if not mp.is_file():
         return          # `okfy package` will write the whole manifest
@@ -161,7 +161,7 @@ def save_index(bundle: Bundle, idx: dict) -> None:
         return
     data["index_content_fingerprint"] = idx.get("content_fingerprint")
     data["retrieval_digest"] = retrieval_digest(idx)
-    mp.write_text(json.dumps(data, indent=None) + "\n", encoding="utf-8")
+    mp.write_text(json.dumps(data, indent=None) + "\n", encoding="utf-8", newline="\n")
 
 
 def manifest_digests(bundle: Bundle) -> dict:

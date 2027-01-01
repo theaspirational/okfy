@@ -108,7 +108,7 @@ class Workspace:
             {"name": m.name, "path": str(m.path), "role": m.role, "git_sha": m.git_sha}
             for m in self.members]
         (self.root / MANIFEST).write_text(
-            frontmatter.serialize(self.meta, self.body), encoding="utf-8")
+            frontmatter.serialize(self.meta, self.body), encoding="utf-8", newline="\n")
 
 
 def init_workspace(path: Path, members: list[tuple[str, Path, str]],
@@ -136,9 +136,9 @@ def init_workspace(path: Path, members: list[tuple[str, Path, str]],
     (path / MANIFEST).write_text(frontmatter.serialize(
         manifest,
         f"Federation workspace created {today}. Purpose pending /okfy:workspace.\n"),
-        encoding="utf-8")
+        encoding="utf-8", newline="\n")
     (path / "log.md").write_text(f"# Log\n\n## {today}\n\n- init: workspace\n",
-                                 encoding="utf-8")
+                                 encoding="utf-8", newline="\n")
     run_git(path, "init", "-q", check=True)
     run_git(path, "add", "-A", check=True)
     run_git(path, "commit", "-q", "-m", "init: workspace", check=True)

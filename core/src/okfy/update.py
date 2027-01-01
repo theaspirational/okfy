@@ -1094,10 +1094,10 @@ def refresh_snapshot(bundle: Bundle, *, force: bool = False) -> dict:
 
     # Only now write — every payload above already succeeded.
     (bundle.root / "meta" / "corpus-manifest.json").write_text(
-        manifest_text, encoding="utf-8")
+        manifest_text, encoding="utf-8", newline="\n")
     (bundle.root / "meta" / "source-pins.json").write_text(
-        pins_text, encoding="utf-8")
-    c.path.write_text(corpus_md_text, encoding="utf-8")
+        pins_text, encoding="utf-8", newline="\n")
+    c.path.write_text(corpus_md_text, encoding="utf-8", newline="\n")
     return {"refreshed": True}
 
 
@@ -1217,7 +1217,7 @@ def repair_anchors(bundle: Bundle, *, only: set[tuple[str, str]] | None = None,
                 new_meta = dict(c.meta)
                 new_meta["sources"] = sources
                 c.path.write_text(frontmatter.serialize(new_meta, c.body),
-                                  encoding="utf-8")
+                                  encoding="utf-8", newline="\n")
             repaired.append({**entry, "new_source": new_source})
         return {"repaired": repaired, "skipped": skipped}
     finally:

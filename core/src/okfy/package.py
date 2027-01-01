@@ -516,7 +516,7 @@ def append_log(bundle: Bundle, message: str) -> None:
         text = text.replace(marker, f"{marker}\n\n- {message}", 1)
     else:
         text = text.rstrip("\n") + f"\n\n{marker}\n\n- {message}\n"
-    log.write_text(text, encoding="utf-8")
+    log.write_text(text, encoding="utf-8", newline="\n")
 
 
 def install_precommit(bundle: Bundle) -> None:
@@ -525,7 +525,7 @@ def install_precommit(bundle: Bundle) -> None:
         return  # not a git repo (tests, exotic setups) — silently skip
     hooks.mkdir(exist_ok=True)
     hook = hooks / "pre-commit"
-    hook.write_text(PRECOMMIT, encoding="utf-8")
+    hook.write_text(PRECOMMIT, encoding="utf-8", newline="\n")
     hook.chmod(hook.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
@@ -591,7 +591,7 @@ def _write_memory_protocol(bundle: Bundle, write_policy: str) -> None:
         policy, problems = direct_policy(bundle.purpose())
         protocol = (PATH_ROUTED_PROTOCOL if isinstance(policy, PathPolicy) and not problems
                     else MEMORY_PROTOCOL)
-        p.write_text(GENERATED_MARKER + protocol, encoding="utf-8")
+        p.write_text(GENERATED_MARKER + protocol, encoding="utf-8", newline="\n")
     elif p.is_file() and _is_generated_file(p):
         p.unlink()
         try:
@@ -800,10 +800,10 @@ def package(bundle: Bundle, archetype: Archetype, demote_unretrieved: bool = Fal
     else:
         _clear_shard_dir(bundle)
     (bundle.root / "index.md").write_bytes(resident_index.encode("utf-8"))  # LF on every platform, see _write_shard_files
-    (bundle.root / "README.md").write_text(render_readme(bundle, archetype), encoding="utf-8")
+    (bundle.root / "README.md").write_text(render_readme(bundle, archetype), encoding="utf-8", newline="\n")
     (bundle.root / "AGENTS.md").write_text(
-        render_agents_md(bundle, archetype, shard=shard_index), encoding="utf-8")
-    (bundle.root / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+        render_agents_md(bundle, archetype, shard=shard_index), encoding="utf-8", newline="\n")
+    (bundle.root / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8", newline="\n")
     _write_memory_protocol(bundle, str(bundle.purpose().get("write_policy", "")))
     # fingerprint of the concept set the generated docs describe — any later
     # mutation makes the package provably stale (validate --strict-package)
@@ -834,7 +834,7 @@ def package(bundle: Bundle, archetype: Archetype, demote_unretrieved: bool = Fal
     if demote:
         manifest["demoted"] = sorted(demote)
     (bundle.root / "meta" / "package.json").write_text(
-        json.dumps(manifest) + "\n", encoding="utf-8")
+        json.dumps(manifest) + "\n", encoding="utf-8", newline="\n")
     save_index(bundle, idx)
     install_precommit(bundle)
     append_log(bundle, "package: regenerated index.md, README.md, AGENTS.md, "
@@ -855,14 +855,14 @@ def package_workspace(ws) -> None:
     agents = Template(tmpl_path.read_text(encoding="utf-8")).substitute(
         title=_one_line(ws.meta.get("title", "Workspace")), members_table=rows,
         queries_note=qnote)
-    (ws.root / "AGENTS.md").write_text(agents, encoding="utf-8")
-    (ws.root / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+    (ws.root / "AGENTS.md").write_text(agents, encoding="utf-8", newline="\n")
+    (ws.root / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8", newline="\n")
     (ws.root / "README.md").write_text(
         f"# {_one_line(ws.meta.get('title', 'Workspace'))}\n\n"
         f"An OKFy federation workspace: no knowledge of its own, only the\n"
         f"manifest, roles, and reviewed crosswalks over these member bundles:\n\n"
         f"{rows}\n\nAgents: read [AGENTS.md](AGENTS.md). "
-        f"Humans: `okfy query {ws.root} \"...\"`.\n", encoding="utf-8")
+        f"Humans: `okfy query {ws.root} \"...\"`.\n", encoding="utf-8", newline="\n")
     append_log_ws = ws.root / "log.md"
     if append_log_ws.is_file():
         b = Bundle.__new__(Bundle)          # append_log needs only .root

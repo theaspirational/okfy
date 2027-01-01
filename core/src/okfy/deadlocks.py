@@ -17,6 +17,10 @@ A new git cannot take the lock meanwhile: it is there. Nothing is deleted: the f
 `.git/okfy-dead-locks/`. To git that is an owner's `rm`: the killed process's change never happens.
 Elsewhere (macOS, a container, a network file system) nothing moves and the lock is reported, as before.
 
+On Windows, which ends every program at once when its user signs out, the proof is another one: the lock is on a disk of
+this computer, no program of the name git runs at all, whoever's it is, nor a virtual machine that could have one, and
+nobody has the lock open.
+
 Not seen from here: a git on another machine or in a virtual machine that writes to this directory
 through a share, and a program with a git library that is stopped between closing a lock and renaming it.
 """
@@ -25,6 +29,11 @@ import stat
 import time
 from pathlib import Path
 
+from okfy import files
+
+if files.WINDOWS:
+    from okfy import winfiles
+
 AGE = 600
 SETTLE = 1.0
 ASIDE = "okfy-dead-locks"
@@ -32,10 +41,14 @@ _FIRST_PID_NAMESPACE = "pid:[4026531836]"
 _LOCAL = {"ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "bcachefs", "zfs", "tmpfs"}
 # They run for good and take no lock of a repository.
 _DAEMONS = {b"fsmonitor--daemon", b"credential-cache--daemon"}
+# Windows: a Linux beside it can have a git that this list of programs does not show.
+_VIRTUAL = ("vmmem", "wsl", "docker")
 
 
 def _on_this_machine(path):
     """Whether every process that can reach `path` is in this process's /proc."""
+    if files.WINDOWS:
+        return winfiles.is_local(path) and not any(name.startswith(_VIRTUAL) for name in winfiles.programs())
     if os.readlink("/proc/self/ns/pid") != _FIRST_PID_NAMESPACE or not os.path.exists("/proc/1/stat"):
         return False
     found = (0, "")     # the last mount on the longest directory above `path`
@@ -49,10 +62,10 @@ def _on_this_machine(path):
 
 def _look(path):
     """(device, inode, size, mtime, ctime, bytes) of the lock; raises when it is not this user's own file."""
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    fd = files.open_fd(path, os.O_RDONLY)
     with os.fdopen(fd, "rb") as fh:
         here = os.fstat(fd)
-        if not stat.S_ISREG(here.st_mode) or here.st_nlink != 1 or here.st_uid != os.getuid():
+        if not stat.S_ISREG(here.st_mode) or here.st_nlink != 1 or not files.is_mine(here):
             raise ValueError("not a plain file of this user")
         return here.st_dev, here.st_ino, here.st_size, here.st_mtime_ns, here.st_ctime_ns, fh.read()
 
@@ -99,7 +112,9 @@ def _has_open(proc, seen):
     return False
 
 
-def _owner_may_live(git_dir, seen):
+def _owner_may_live(git_dir, name, seen):
+    if files.WINDOWS:
+        return any(each.startswith("git") for each in winfiles.programs()) or winfiles.in_use(git_dir / name)
     for proc in Path("/proc").glob("[0-9]*"):
         try:
             status = dict(line.split(":\t", 1) for line in (proc / "status").read_text().splitlines() if ":\t" in line)
@@ -128,7 +143,7 @@ def move_dead_locks(git_dir, names):
                 or not _on_this_machine(git_dir)):
             return moved
         time.sleep(SETTLE)
-        if any(_look(git_dir / name) != seen or _owner_may_live(git_dir, seen) for name, seen in looks.items()):
+        if any(_look(git_dir / name) != seen or _owner_may_live(git_dir, name, seen) for name, seen in looks.items()):
             return moved
         for name, seen in looks.items():
             (git_dir / ASIDE).mkdir(mode=0o700, exist_ok=True)

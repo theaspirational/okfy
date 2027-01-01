@@ -206,7 +206,7 @@ def init_bundle(path: Path | None, corpus: Path, language: str = "en",
     meta.mkdir()
     today = datetime.date.today().isoformat()
 
-    (path / ".gitignore").write_text(".okfy-cache/\n", encoding="utf-8")
+    (path / ".gitignore").write_text(".okfy-cache/\n", encoding="utf-8", newline="\n")
     (meta / "purpose.md").write_text(serialize(
         {"type": "Purpose", "title": "(to be written by Purpose Interview)",
          "bundle_uid": new_id(),
@@ -218,16 +218,16 @@ def init_bundle(path: Path | None, corpus: Path, language: str = "en",
          # stay exempt BY CONSTRUCTION, because they simply do not carry the key
          # and nothing here rewrites them.
          "acceptance": {"dissent": "required"}},
-        "Purpose statement pending — /okfy:new fills this in.\n"), encoding="utf-8")
+        "Purpose statement pending — /okfy:new fills this in.\n"), encoding="utf-8", newline="\n")
     (meta / "corpus-manifest.json").write_text(
-        json.dumps(manifest, indent=0, sort_keys=True), encoding="utf-8")
+        json.dumps(manifest, indent=0, sort_keys=True), encoding="utf-8", newline="\n")
     (meta / "corpus.md").write_text(serialize(
         {"type": "CorpusSnapshot", "corpus": str(corpus), "extracted_at": today,
          "git_sha": _corpus_git_sha(corpus), "manifest": "corpus-manifest.json",
          "manifest_digest": manifest_digest(manifest), "embed": embed},
-        f"Snapshot of {corpus} taken {today}.\n"), encoding="utf-8")
+        f"Snapshot of {corpus} taken {today}.\n"), encoding="utf-8", newline="\n")
     (path / "log.md").write_text(f"# Log\n\n## {today}\n\n- init: bundle skeleton\n",
-                                 encoding="utf-8")
+                                 encoding="utf-8", newline="\n")
 
     if not embed:
         _git(path, "init", "-q")

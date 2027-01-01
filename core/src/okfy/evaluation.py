@@ -48,7 +48,7 @@ def _save(bundle: Bundle, data: dict) -> None:
     p = eval_path(bundle)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
-                 encoding="utf-8")
+                 encoding="utf-8", newline="\n")
 
 
 def _slim(h: dict) -> dict:

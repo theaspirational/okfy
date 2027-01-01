@@ -27,7 +27,7 @@ def _append_section(path: Path, heading: str, line: str) -> None:
         body = body.replace(heading, f"{heading}\n{line}", 1)
     else:
         body = body.rstrip("\n") + f"\n\n{heading}\n{line}\n"
-    path.write_text(frontmatter.serialize(meta, body), encoding="utf-8")
+    path.write_text(frontmatter.serialize(meta, body), encoding="utf-8", newline="\n")
 
 
 def _decision_in_scope(scope_ids: dict, d: dict) -> bool:
@@ -103,7 +103,7 @@ def export_workspace(ws: Workspace, out: Path) -> Path:
                 continue
             new_body = _prefix_links(body, m.name)
             if new_body != body:
-                p.write_text(frontmatter.serialize(meta, new_body), encoding="utf-8")
+                p.write_text(frontmatter.serialize(meta, new_body), encoding="utf-8", newline="\n")
 
     links_out = out / "links"
     n_rows_dropped = 0
@@ -119,7 +119,7 @@ def export_workspace(ws: Workspace, out: Path) -> Path:
                 n_rows_dropped += len(rows) - len(kept_rows)
                 meta = dict(meta)
                 meta["rows"] = kept_rows
-                p.write_text(frontmatter.serialize(meta, body), encoding="utf-8")
+                p.write_text(frontmatter.serialize(meta, body), encoding="utf-8", newline="\n")
 
     def fused_path(ref: str) -> tuple[Path, str]:
         member, cid = parse_ref(ref)
@@ -153,7 +153,7 @@ def export_workspace(ws: Workspace, out: Path) -> Path:
          "test_queries": ws.meta.get("test_queries") or ["(from workspace)"]},
         "One-way export fusion of a federation workspace. "
         "Do not update in place — re-export from the workspace.\n"),
-        encoding="utf-8")
+        encoding="utf-8", newline="\n")
     corpus_meta = {"type": "CorpusSnapshot", "corpus": str(ws.root),
                    "extracted_at": today, "exported": True,
                    "members": [{"name": m.name, "path": str(m.path),
@@ -165,8 +165,8 @@ def export_workspace(ws: Workspace, out: Path) -> Path:
         corpus_meta["personal_scope"] = personal_scope_report
     (meta_dir / "corpus.md").write_text(frontmatter.serialize(
         corpus_meta, f"Export fusion of workspace {ws.root} on {today}.\n"),
-        encoding="utf-8")
-    (out / ".gitignore").write_text(f"{CACHE_DIR}/\n", encoding="utf-8")
+        encoding="utf-8", newline="\n")
+    (out / ".gitignore").write_text(f"{CACHE_DIR}/\n", encoding="utf-8", newline="\n")
     log_line = f"- export: fused {len(ws.members)} members"
     if personal_scope_report:
         parts = ", ".join(
@@ -177,21 +177,21 @@ def export_workspace(ws: Workspace, out: Path) -> Path:
             log_line += f"; {n_rows_dropped} crosswalk row(s) excluded"
         log_line += ")"
     (out / "log.md").write_text(f"# Log\n\n## {today}\n\n{log_line}\n",
-                                encoding="utf-8")
+                                encoding="utf-8", newline="\n")
 
     from okfy.package import render_index
     b = Bundle(out)
-    (out / "index.md").write_text(render_index(b), encoding="utf-8")
+    (out / "index.md").write_text(render_index(b), encoding="utf-8", newline="\n")
     (out / "README.md").write_text(
         f"# {ws.meta.get('title', 'Exported fusion')} (exported fusion)\n\n"
         "Frozen one-way export of a federation workspace. `okfy diff/update/"
         "snapshot` refuse on this bundle — re-export from the workspace for a "
-        "fresh copy.\n", encoding="utf-8")
+        "fresh copy.\n", encoding="utf-8", newline="\n")
     src_agents = ws.root / "AGENTS.md"
     if src_agents.is_file():
         (out / "AGENTS.md").write_text(src_agents.read_text(encoding="utf-8"),
-                                       encoding="utf-8")
-        (out / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8")
+                                       encoding="utf-8", newline="\n")
+        (out / "CLAUDE.md").write_text("@AGENTS.md\n", encoding="utf-8", newline="\n")
     run_git(out, "init", "-q", check=True)
     run_git(out, "add", "-A", check=True)
     run_git(out, "commit", "-q", "-m", "export: fused workspace", check=True)

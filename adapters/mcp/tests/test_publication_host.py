@@ -23,6 +23,8 @@ from okfy import evolution, frontmatter
 from okfy.gitenv import run_git
 from okfy.init import init_bundle
 
+KILL = getattr(signal, "SIGKILL", signal.SIGTERM)      # Windows: os.kill ends the process with it, as its exit code
+
 ACTOR = "fixture/1"
 STORED = {"result": {"stored": True}}
 DENIED = {"error": {"code": -32000, "message": "denied"}}
@@ -495,7 +497,7 @@ class Unanswered(Host):
                             c.close()       # well before RECORD_SECONDS
                             self.assertEqual(list(self.scratch.iterdir()), [])
                         else:
-                            c.proc.send_signal(signal.SIGKILL)
+                            c.proc.send_signal(KILL)
                             c.proc.wait()
                             self.assertEqual(len(list(self.scratch.iterdir())), 1)
                     self.assertEqual((refs(self.root), files(self.root)), before)

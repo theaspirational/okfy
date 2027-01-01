@@ -108,7 +108,7 @@ def add_row(bundle: Bundle, run_id: str, group: str, drafts, claim: str,
         bundle, group, row["drafts"])
     path = dissent_path(bundle)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
+    with path.open("a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
     _commit(bundle, [DISSENT], f"dissent: {verdict} {group}")
     return row
@@ -148,7 +148,7 @@ def waive(bundle: Bundle, group: str, reason: str) -> dict:
     _check(row)
     path = dissent_path(bundle)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as f:
+    with path.open("a", encoding="utf-8", newline="\n") as f:
         f.write(json.dumps(row, ensure_ascii=False) + "\n")
     _commit(bundle, [DISSENT], f"dissent: waive {group}")
     return row

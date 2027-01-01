@@ -1,12 +1,11 @@
 import contextlib
 import errno
-import fcntl
 import os
 from fnmatch import fnmatch
 from math import ceil
 from pathlib import Path
 
-from okfy import frontmatter
+from okfy import files, frontmatter
 from okfy.actor import utc_now
 from okfy.bundle import Bundle, drop_bundle_paths
 from okfy.gitenv import git_marker, run_git
@@ -403,7 +402,7 @@ def append_segments_to_plan(bundle: Bundle, segments: list[dict]) -> None:
     if plan is None:
         raise FileNotFoundError("meta/extraction-plan.md missing — run /okfy:new first")
     plan.meta["segments"] = (plan.meta.get("segments") or []) + segments
-    plan.path.write_text(frontmatter.serialize(plan.meta, plan.body), encoding="utf-8")
+    plan.path.write_text(frontmatter.serialize(plan.meta, plan.body), encoding="utf-8", newline="\n")
 
 
 def write_segments_to_plan(bundle: Bundle, segments: list[dict]) -> None:
@@ -411,7 +410,7 @@ def write_segments_to_plan(bundle: Bundle, segments: list[dict]) -> None:
     if plan is None:
         raise FileNotFoundError("meta/extraction-plan.md missing — run /okfy:new first")
     plan.meta["segments"] = segments
-    plan.path.write_text(frontmatter.serialize(plan.meta, plan.body), encoding="utf-8")
+    plan.path.write_text(frontmatter.serialize(plan.meta, plan.body), encoding="utf-8", newline="\n")
 
 
 @contextlib.contextmanager
@@ -419,18 +418,15 @@ def _plan_lock(bundle: Bundle):
     """One extraction-plan write at a time. Stage 4 runs up to 4 workers
     concurrently, each ending with its own `segment-status <id> done` — two
     concurrent read-modify-writes of meta/extraction-plan.md can otherwise
-    silently lose one of them. Same fcntl pattern as `proposals.review_lock`,
+    silently lose one of them. Same pattern as `proposals.review_lock`,
     a sibling lock file beside it in the already-gitignored cache dir (so no
     bundle worktree is dirtied by an untracked lock)."""
     from okfy.index import index_path
     lock = index_path(bundle).parent / "plan.lock"
     lock.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock, "a") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        try:
-            yield lock
-        finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
+    with files.open_lock(lock) as fh:
+        files.lock(fh)
+        yield lock
 
 
 def set_segment_status(bundle: Bundle, segment_id: str, status: str, *,
@@ -513,6 +509,6 @@ def set_segment_status(bundle: Bundle, segment_id: str, status: str, *,
             seg["status_at"] = utc_now()
         plan.meta["segments"] = segs
         plan.path.write_text(frontmatter.serialize(plan.meta, plan.body),
-                             encoding="utf-8")
+                             encoding="utf-8", newline="\n")
     return {"segment_id": segment_id, "status": status,
            "legacy_unbacked": legacy_unbacked}

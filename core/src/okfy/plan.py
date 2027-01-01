@@ -8,16 +8,14 @@ nothing of it but committed objects reaches the clone: no draft, no staged edit,
 under its review lock. Nothing here is durable: what is not published is gone with the clone.
 """
 import contextlib
-import fcntl
 import json
 import os
 import re
-import shutil
 import stat
 import uuid
 from pathlib import Path
 
-from okfy import evolution, memory, proposals as p, publication
+from okfy import evolution, files, memory, proposals as p, publication
 from okfy.actor import check_actor
 from okfy.bundle import Bundle
 from okfy.evolution import blob, digest, git, head, refuse
@@ -30,12 +28,7 @@ _NAME = re.compile(r"okfy-plan-[0-9a-f]{32}")
 
 def check_scratch(path):
     """`path`, when it is a directory only this user can enter."""
-    try:
-        info = os.lstat(path)
-    except OSError:
-        info = None
-    if info is None or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() \
-            or stat.S_IMODE(info.st_mode) != 0o700:
+    if not files.is_private_directory(path):
         refuse("the scratch directory must exist, belong to this user and have mode 0700")
     return Path(path)
 
@@ -50,8 +43,8 @@ def _open_workspace(scratch, bundle):
     inherits that file, so the lock ends with this process, however it ends."""
     path = scratch / f"okfy-plan-{uuid.uuid4().hex}"
     path.mkdir(mode=0o700)
-    owner = open(path / "owner", "xb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW, 0o600))
-    fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)       # before there is anything to recognize
+    owner = files.open_lock(path / "owner", "x", wait=False)
+    files.lock(owner, wait=False)       # before there is anything to recognize
     owner.write(_marker(path.name, bundle))
     owner.flush()
     return path, owner
@@ -59,7 +52,7 @@ def _open_workspace(scratch, bundle):
 
 def _remove_workspace(path):
     """The clone first: while any of it is left, the marker still says whose it is."""
-    shutil.rmtree(path / "bundle", ignore_errors=True)
+    files.remove_tree(path / "bundle")
     if not os.path.lexists(path / "bundle"):
         with contextlib.suppress(OSError):
             os.unlink(path / "owner")
@@ -76,14 +69,14 @@ def remove_orphans(scratch, bundle):
             continue
         with contextlib.suppress(OSError):
             here = path.lstat()
-            if not stat.S_ISDIR(here.st_mode) or here.st_uid != os.geteuid() or stat.S_IMODE(here.st_mode) != 0o700:
+            if not files.is_private_directory(path):
                 continue
-            with open(os.open(path / "owner", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as owner:
+            with files.open_lock(path / "owner", "r", wait=False) as owner:
                 info = os.fstat(owner.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 \
+                if not stat.S_ISREG(info.st_mode) or not files.is_mine(info) or info.st_nlink != 1 \
                         or owner.read(1000) != _marker(name, bundle):
                     continue
-                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)       # BlockingIOError: it lives
+                files.lock(owner, wait=False)       # BlockingIOError: it lives
                 if not os.path.samestat(info, (path / "owner").lstat()) or not os.path.samestat(here, path.lstat()) \
                         or set(os.listdir(path)) - {"owner", "bundle"} \
                         or os.path.lexists(path / "bundle") and not stat.S_ISDIR((path / "bundle").lstat().st_mode):

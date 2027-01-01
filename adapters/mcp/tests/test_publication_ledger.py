@@ -21,6 +21,9 @@ from okfy import evolution, frontmatter, proposals, publication
 from okfy.bundle import Bundle
 from okfy.init import init_bundle
 
+KILL = getattr(signal, "SIGKILL", signal.SIGTERM)      # Windows: os.kill ends the process with it, as its exit code
+KILLED = -KILL if os.name == "posix" else KILL
+
 ACTOR, LEDGER = "fixture/1", "meta/memory.jsonl"
 TOOL = "okfy_publication_ledger"
 KEYS = {"version", "state", "reason", "path", "head", "file", "committed", "pending", "torn"}
@@ -331,7 +334,7 @@ class PublicationLedger(Fixture):
             asked = json.loads(server.proc.stdout.readline())
             server.line({"id": asked["id"], "result": {"stored": True}})
             self.until((flag / "reached").exists)
-            server.proc.send_signal(signal.SIGKILL)
+            server.proc.send_signal(KILL)
             server.proc.wait()
         with Server(self.base) as server:
             self.expect("unknown", server)          # git, still in the hook, holds the lock
@@ -357,11 +360,12 @@ class PublicationLedger(Fixture):
 # A writer that is killed at one point of `salvage`: `python -c DIE <bundle> <point>`, expected on stdin.
 DIE = """
 import json, os, signal, sys
+KILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 from okfy import proposals, publication
 from okfy.bundle import Bundle
 real, seen = publication._sync, []
 def die(*_):
-    os.kill(os.getpid(), signal.SIGKILL)
+    os.kill(os.getpid(), KILL)
 def sync(path):
     seen.append(path)
     if len(seen) == int(sys.argv[2]):
@@ -495,7 +499,7 @@ class Salvage(SalvageFixture):
                 live = self.ledger.read_bytes()
                 died = subprocess.run([sys.executable, "-c", DIE, str(self.root), point],
                                       input=json.dumps(expected), text=True, capture_output=True)
-                self.assertEqual(died.returncode, -signal.SIGKILL, died.stderr)
+                self.assertEqual(died.returncode, KILLED, died.stderr)
                 self.assertEqual(self.ledger.read_bytes(), live[:-len(torn)] if cut else live)
                 self.assertEqual(len(self.records()) - before, saved)
                 if saved and not cut:
@@ -757,7 +761,7 @@ class OwnerDecisions(SalvageFixture):
             expected, live = self.look(), self.ledger.read_bytes()
             died = subprocess.run([sys.executable, "-c", DIE, str(self.root), point],
                                   input=json.dumps(expected), text=True, capture_output=True)
-            self.assertEqual(died.returncode, -signal.SIGKILL, died.stderr)
+            self.assertEqual(died.returncode, KILLED, died.stderr)
             self.assertEqual((self.ledger.read_bytes(), len(self.records())), (live, int(point)))
             self.stopped("Row" + point)
             self.salvaged(expected, rows, torn)         # HEAD did not move: the same call still finishes
@@ -805,16 +809,17 @@ class OwnerDecisions(SalvageFixture):
 # A process killed after it wrote only `argv[3]` bytes of one ledger append, by `module`'s os.write.
 CUT = """
 import json, os, signal, sys
+KILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 from okfy import memory, proposals, publication
 from okfy.bundle import Bundle
 bundle, verb, size, arg = Bundle(sys.argv[1]), sys.argv[2], int(sys.argv[3]), json.load(sys.stdin)
 real = os.write
 def cut(fd, data):
-    if os.path.basename(os.readlink(f"/proc/self/fd/{fd}")) != "memory.jsonl":
+    if not os.path.samestat(os.fstat(fd), os.stat(bundle.root / "meta/memory.jsonl")):
         return real(fd, data)
     if size:
         real(fd, bytes(data)[:size])
-    os.kill(os.getpid(), signal.SIGKILL)
+    os.kill(os.getpid(), KILL)
 os.write = cut
 if verb == "reconcile":
     publication.reconcile(bundle, arg)
@@ -845,7 +850,7 @@ class Reconcile(SalvageFixture):
     def killed(self, verb, size, arg):
         died = subprocess.run([sys.executable, "-c", CUT, str(self.root), verb, str(size)],
                               input=json.dumps(arg), text=True, capture_output=True)
-        self.assertEqual(died.returncode, -signal.SIGKILL, died.stderr)
+        self.assertEqual(died.returncode, KILLED, died.stderr)
 
     def reconcile(self, expected):
         self.look()
@@ -1213,7 +1218,7 @@ class UnreadableLedger(SalvageFixture):
         self.tear("First")
         died = subprocess.run([sys.executable, "-c", DIE, str(self.root), "0"],
                               input=json.dumps(self.look()), text=True, capture_output=True)
-        self.assertEqual(died.returncode, -signal.SIGKILL, died.stderr)
+        self.assertEqual(died.returncode, KILLED, died.stderr)
         self.stops(self.CODE)
 
     def test_other_uncertainty_keeps_its_code(self):

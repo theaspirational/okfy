@@ -136,5 +136,5 @@ def write_job(bundle: Bundle, job: dict) -> Path:
     out = bundle.root / "meta" / "jobs" / f"{job['segment']}.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(job, ensure_ascii=False, indent=1) + "\n",
-                   encoding="utf-8")
+                   encoding="utf-8", newline="\n")
     return out

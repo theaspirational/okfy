@@ -31,7 +31,6 @@ The caller keeps the intent (see `Host`). OKFy stores no copy of it, and it hold
 lengths and hashes, never file contents. See docs/published-plans.md.
 """
 import contextlib
-import fcntl
 import json
 import os
 import re
@@ -44,7 +43,7 @@ import uuid
 from dataclasses import dataclass
 from typing import Protocol
 
-from okfy import frontmatter, memory, proposals as p
+from okfy import files, frontmatter, memory, proposals as p
 from okfy.actor import utc_now
 from okfy.bundle import PROPOSAL_DIR
 from okfy.deadlocks import move_dead_locks
@@ -206,8 +205,8 @@ def _read_epoch(bundle, oid):
 def _mutating_git(bundle, lock, *args, **kw):
     """A git child that can still act after we are killed holds the review lock until it, and any
     hook it started, exits. (fsmonitor is a daemon and would hold it for good.)"""
-    return run_git(bundle.root, "-c", "core.fsmonitor=false", *args, capture_output=True,
-                   pass_fds=(lock.fileno(),), **kw)
+    with files.keeping(lock) as held:
+        return run_git(bundle.root, "-c", "core.fsmonitor=false", *args, capture_output=True, **held, **kw)
 
 
 def _transaction(bundle, lock, message, *lines):
@@ -425,7 +424,7 @@ def _forward(bundle, intent, rel):
     try:
         # An editor that saves between the read above and this replace loses that save.
         if data is None:
-            path.unlink()
+            files.unlink(path)
         else:
             path.parent.mkdir(parents=True, exist_ok=True)
             p._atomic_write(path, data)
@@ -493,7 +492,7 @@ def _take_index_lock(bundle, ref):
 def _write_lock(path):
     """Whether it was free; raises when it cannot be written, and then leaves nothing."""
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        fd = files.open_fd(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
     except FileExistsError:
         return False
     try:
@@ -548,7 +547,7 @@ def _forward_index(bundle, op, intent):
                         env={"GIT_INDEX_FILE": f"{tmp}/index"}, capture_output=True)
         if moved.returncode or not _own_index_lock(bundle):
             return False
-        os.replace(f"{tmp}/index", index)
+        files.replace(f"{tmp}/index", index)
     return True
 
 
@@ -947,15 +946,13 @@ def _reading(bundle):
     """The review lock, shared, for a caller that changes nothing: a missing lock file is not
     created (yields None). Raises BlockingIOError while a writer, or a git child of one, has it."""
     try:
-        fd = os.open(index_path(bundle).parent / "review.lock", os.O_RDONLY | os.O_NOFOLLOW)
+        fh = files.open_lock(index_path(bundle).parent / "review.lock", "r", shared=True, wait=False)
     except FileNotFoundError:
         yield None
         return
-    try:
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        yield fd
-    finally:
-        os.close(fd)
+    with fh:
+        files.lock(fh, shared=True, wait=False)
+        yield fh
 
 
 def status(bundle, intent):
@@ -1045,15 +1042,10 @@ def _ledger_answer(state, reason, seen):
             **dict.fromkeys(("head", "file", "committed", "pending", "torn")), **seen}
 
 
+_sync = files.sync
+
+
 # --- salvage --------------------------------------------------------------------------------------
-
-def _sync(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
 
 def _same_ledger(answer, expected):
     """Exactly, types included (`True` is not 1). `reason` is prose and no evidence."""
@@ -1131,7 +1123,7 @@ def _salvage(bundle, expected, begun):
     if fragment not in fragments(log.read_bytes()):
         raise Held("log.md changed while the fragment was saved")
     if not replayed:
-        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
+        fd = files.open_fd(path, os.O_RDWR)
         with os.fdopen(fd, "r+b") as fh:
             _check_index(bundle)
             again = _ledger_answer(*_read_ledger(bundle))
@@ -1243,7 +1235,7 @@ def _complete(bundle, expected, begun):
     replayed = live == data
     if not replayed:
         # Appended through the descriptor that was compared: nobody else's bytes can be replaced.
-        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
+        fd = files.open_fd(path, os.O_RDWR | os.O_APPEND)
         with os.fdopen(fd, "r+b", buffering=0) as fh:
             _check_index(bundle)
             _check_settled(bundle)

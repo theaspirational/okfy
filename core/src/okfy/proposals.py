@@ -5,7 +5,6 @@ they commit with --no-verify because they ARE the authority the pre-commit
 hook defers to."""
 import contextlib
 import datetime
-import fcntl
 import functools
 import hashlib
 import json
@@ -16,7 +15,7 @@ import stat
 import unicodedata
 from pathlib import Path
 
-from okfy import frontmatter, memory
+from okfy import files, frontmatter, memory
 from okfy.actor import (MAX_ACTOR_CHARS, check_actor, check_owner_actor, owner_actor,
                         utc_now)
 from okfy.bm25 import tokenize
@@ -217,8 +216,8 @@ def review_lock(bundle: Bundle, *, direct=False, wait=True, guard=True):
         from okfy.evolution import regular_path
         regular_path(bundle, lock)
     lock.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock, "a") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    with files.open_lock(lock, wait=wait) as fh:
+        files.lock(fh, wait=wait)
         yield fh
 
 
@@ -988,7 +987,7 @@ def _store_proposal(bundle: Bundle, prepared: dict) -> Path:
     path = prepared["path"]
     path.parent.mkdir(exist_ok=True)
     path.write_text(frontmatter.serialize(prepared["meta"], prepared["body"]),
-                    encoding="utf-8")
+                    encoding="utf-8", newline="\n")
     old_proposal = prepared["old_proposal"]
     old_content = None
     if old_proposal is not None:
@@ -2047,7 +2046,7 @@ def _accept(bundle: Bundle, proposal_id: str, archetype=None, *,
             lex_meta = {"type": "Lexicon", "title": "Lexicon", "rows": rows}
             lex_body, lex_path = "Rows.\n", bundle.root / "meta/lexicon.md"
         lex_path.parent.mkdir(parents=True, exist_ok=True)
-        lex_path.write_text(frontmatter.serialize(lex_meta, lex_body), encoding="utf-8")
+        lex_path.write_text(frontmatter.serialize(lex_meta, lex_body), encoding="utf-8", newline="\n")
         c.path.unlink()
         memory.record(bundle, "accept", actor=owner, proposal=proposal_id,
                       target=None, action=action, content_sha256=content_sha256(c.body),
@@ -2129,7 +2128,7 @@ def _accept(bundle: Bundle, proposal_id: str, archetype=None, *,
         # right here, not trusted from the proposal alone.
         _assert_write_inside_bundle(bundle, new_path)
         new_path.parent.mkdir(parents=True, exist_ok=True)
-        new_path.write_text(frontmatter.serialize(new_meta, c.body), encoding="utf-8")
+        new_path.write_text(frontmatter.serialize(new_meta, c.body), encoding="utf-8", newline="\n")
 
         # The OLD concept stays — reviewed staleness (ADR-0013), via the same
         # fields set_stale writes, plus the successor link.
@@ -2139,7 +2138,7 @@ def _accept(bundle: Bundle, proposal_id: str, archetype=None, *,
         old_meta["stale_reason"] = f"superseded by {new_id}"
         old_meta["stale_since"] = datetime.date.today().isoformat()
         existing.path.write_text(frontmatter.serialize(old_meta, existing.body),
-                                 encoding="utf-8")
+                                 encoding="utf-8", newline="\n")
 
         c.path.unlink()
         memory.record(bundle, "accept", actor=entry["by"], proposal=proposal_id,
@@ -2210,7 +2209,7 @@ def _accept(bundle: Bundle, proposal_id: str, archetype=None, *,
     tpath = bundle.root / f"{target}.md"
     _assert_write_inside_bundle(bundle, tpath)   # see the supersede branch above
     tpath.parent.mkdir(parents=True, exist_ok=True)
-    tpath.write_text(frontmatter.serialize(meta, c.body), encoding="utf-8")
+    tpath.write_text(frontmatter.serialize(meta, c.body), encoding="utf-8", newline="\n")
     c.path.unlink()
     memory.record(bundle, "accept", actor=entry["by"], proposal=proposal_id,
                   target=target, action=action, content_sha256=entry["content"],
@@ -2336,7 +2335,7 @@ def refine(bundle: Bundle, concept_id: str, text: str, message: str = "") -> Non
                 f"refined text changes {key} ({existing.meta.get(key)!r} -> "
                 f"{meta.get(key)!r}) — an id is never recomputed; keep the "
                 f"{key} line as it is")
-    existing.path.write_text(text, encoding="utf-8")
+    existing.path.write_text(text, encoding="utf-8", newline="\n")
     memory.record(bundle, "accept", actor=owner_actor(bundle), proposal=None,
                   target=concept_id, action="update", content_sha256=content_sha256(body),
                   origin="owner-refine")
@@ -2428,8 +2427,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
     a plain `open(..., "wb")` would make a new file, and takes the target's
     mode when there is one."""
     tmp = path.with_name(f".okfy-{secrets.token_hex(8)}.tmp")   # fixed length: fits any name
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                 | getattr(os, "O_NOFOLLOW", 0), 0o666)
+    fd = files.open_fd(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
@@ -2437,7 +2435,7 @@ def _atomic_write(path: Path, data: bytes) -> None:
             os.fsync(fh.fileno())
         if path.exists():
             os.chmod(tmp, stat.S_IMODE(path.stat().st_mode))
-        os.replace(tmp, path)
+        files.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -2719,7 +2717,7 @@ def overdue(bundle: Bundle) -> list[dict]:
 
 
 def _rewrite_meta(bundle: Bundle, concept: Concept, meta: dict, message: str) -> None:
-    concept.path.write_text(frontmatter.serialize(meta, concept.body), encoding="utf-8")
+    concept.path.write_text(frontmatter.serialize(meta, concept.body), encoding="utf-8", newline="\n")
     append_log(bundle, message)
     _commit(bundle, [f"{concept.id}.md", "log.md"], message)
 

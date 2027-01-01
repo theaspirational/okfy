@@ -116,7 +116,7 @@ def write_rows(ws_root: Path, a: str, b: str, rows: list[Row], note: str = "") -
         {"type": "Crosswalk", "title": f"Crosswalk {lo} -- {hi}",
          "members": [lo, hi],
          "rows": [r.as_dict() for r in rows]},
-        note or "Reviewed cross-bundle links.\n"), encoding="utf-8")
+        note or "Reviewed cross-bundle links.\n"), encoding="utf-8", newline="\n")
     return p
 
 

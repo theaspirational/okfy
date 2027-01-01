@@ -23,6 +23,9 @@ from okfy.bundle import Bundle
 from okfy.init import init_bundle
 from okfy.plan import Plan
 
+KILL = getattr(signal, "SIGKILL", signal.SIGTERM)      # Windows: os.kill ends the process with it, as its exit code
+KILLED = -KILL if os.name == "posix" else KILL
+
 ACTOR, LEDGER, SECRET = "fixture/1", "meta/memory.jsonl", "pendingfictionaltext"
 A, B, W, C = "notes/a", "notes/b", "notes/w", "core/c"
 
@@ -51,12 +54,13 @@ class Host:
 # python -c DIE <base> <point> <file for the intent>
 DIE = """
 import json, os, signal, sys
+KILL = getattr(signal, "SIGKILL", signal.SIGTERM)
 sys.path.insert(0, sys.argv[4])
 import test_plan as t
 from pathlib import Path
 from okfy import proposals, publication
 def die(*_):
-    os.kill(os.getpid(), signal.SIGKILL)
+    os.kill(os.getpid(), KILL)
 case, point = t.Case(), sys.argv[2]
 case.attach(Path(sys.argv[1]))
 def store(intent):
@@ -554,7 +558,7 @@ class Interrupted(Case):
         stored = self.base / f"{ident()}.json"
         done = subprocess.run([sys.executable, "-c", DIE, str(self.base), str(point), str(stored),
                                str(Path(__file__).parent)], capture_output=True, text=True, timeout=60)
-        self.assertEqual(done.returncode, -signal.SIGKILL, done.stderr)
+        self.assertEqual(done.returncode, KILLED, done.stderr)
         return json.loads(stored.read_text()) if stored.exists() else None
 
     def test_all_old_or_all_new(self):

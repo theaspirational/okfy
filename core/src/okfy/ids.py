@@ -126,7 +126,7 @@ def _add_key(path, key: str, value: str) -> None:
         same = False
     if not same:
         out = frontmatter.serialize(*want)
-    path.write_text(out, encoding="utf-8")
+    path.write_text(out, encoding="utf-8", newline="\n")
 
 
 def _refuse_unsafe_target(bundle: Bundle, path) -> None:

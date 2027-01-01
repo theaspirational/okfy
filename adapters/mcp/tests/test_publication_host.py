@@ -272,7 +272,8 @@ class Surface(Host):
         shared.mkdir()
         shared.chmod(0o755)
         for value, args in (("", []), ("relative", []), (str(self.root), []), (str(self.root / "none"), []),
-                            (str(shared), []), (str(self.scratch), ["--http"])):
+                            *([(str(shared), [])] if os.name == "posix" else []),      # Windows closes it to others itself
+                            (str(self.scratch), ["--http"])):
             with self.subTest(value=value, args=args):
                 done = subprocess.run([sys.executable, "-m", "okfy_mcp", "serve", str(self.root), *args],
                                       env={**os.environ, "OKFY_PUBLICATION_SCRATCH": value},

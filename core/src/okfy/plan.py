@@ -132,7 +132,7 @@ class Plan:
         # blobs of staged drafts that no commit names. The transport sends only what the branch reaches.
         git(self.live, "clone", "-q", "--no-local", "--no-hardlinks", "--no-tags", "--single-branch",
             "--template=", "--branch", self.ref.removeprefix("refs/heads/"), "-c", "core.hooksPath=/dev/null",
-            "-c", "core.fsmonitor=false", "-c", "gc.auto=0", "-c", "commit.gpgsign=false",
+            "-c", "core.autocrlf=false", "-c", "core.fsmonitor=false", "-c", "gc.auto=0", "-c", "commit.gpgsign=false",
             "-c", "user.name=okfy-plan", "-c", "user.email=plan@okfy.invalid", "--", str(self.live.root), str(root))
         self.bundle = Bundle(root.resolve())
         git(self.bundle, "config", "--remove-section", "remote.origin")     # no way back from here

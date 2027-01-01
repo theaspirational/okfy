@@ -7,6 +7,7 @@ import re
 import stat
 from pathlib import Path
 
+from okfy import files
 from okfy.bundle import is_bundle_dir
 from okfy.frontmatter import serialize
 from okfy.gitenv import run_git
@@ -231,6 +232,8 @@ def init_bundle(path: Path | None, corpus: Path, language: str = "en",
 
     if not embed:
         _git(path, "init", "-q")
+        if files.WINDOWS:
+            _git(path, "config", "core.autocrlf", "false")      # Git for Windows comes with it on; a page is its bytes
         _git(path, "add", "-A")
         _git(path, "commit", "-q", "-m", "init: bundle skeleton")
     return path.resolve()

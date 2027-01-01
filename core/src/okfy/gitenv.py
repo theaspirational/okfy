@@ -42,6 +42,10 @@ def run_git(repo, *args, **kw) -> subprocess.CompletedProcess:
     env = git_env()
     if "env" in kw:
         env.update(kw.pop("env"))
+    if "input" not in kw:
+        # Never this process's own: an MCP server reads its messages there, and on Windows a child that looks at a
+        # pipe which somebody is reading waits for the next message.
+        kw.setdefault("stdin", subprocess.DEVNULL)
     return subprocess.run(["git", "-C", str(repo), *args], env=env, **kw)
 
 

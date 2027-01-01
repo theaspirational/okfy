@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from okfy import evolution, frontmatter, memory, proposals, publication
+from okfy import evolution, files, frontmatter, memory, proposals, publication
 from okfy.bundle import Bundle
 from okfy.init import init_bundle
 from okfy.plan import Plan
@@ -175,7 +175,7 @@ class Case(unittest.TestCase):
 
     def state(self):
         """Everything of the live bundle but loose objects, OKFy's own cache and unmoved mtimes."""
-        return {str(path.relative_to(self.root)): path.read_bytes() for path in self.root.rglob("*")
+        return {path.relative_to(self.root).as_posix(): path.read_bytes() for path in self.root.rglob("*")
                 if path.is_file() and path.relative_to(self.root).parts[0] != ".okfy-cache"
                 and path.relative_to(self.root).parts[:2] != (".git", "objects")}
 
@@ -380,14 +380,17 @@ class Staging(Case):
         plan, _ = self.three()
         root = plan.bundle.root
         for path in plan.workspace.rglob("*"):
-            self.assertEqual(path.lstat().st_uid, os.geteuid())
+            if os.name == "posix":
+                self.assertEqual(path.lstat().st_uid, os.geteuid())
             if path.is_file():
                 self.assertNotIn(SECRET.encode(), path.read_bytes(), path)
         self.assertEqual(self.git("cat-file", "-e", oid, root=root, check=False), b"")
         self.assertNotIn(oid.encode(), self.git("cat-file", "--batch-all-objects", "--batch-check", root=root))
         self.assertNotIn(str(self.root).encode(), (root / ".git/config").read_bytes())
         self.assertFalse((root / ".git/objects/info/alternates").exists())
-        self.assertEqual(plan.workspace.stat().st_mode & 0o777, 0o700)
+        self.assertTrue(files.is_private_directory(plan.workspace))
+        if os.name == "posix":
+            self.assertEqual(plan.workspace.stat().st_mode & 0o777, 0o700)
 
     def test_watched_pages_follow_the_steps(self):
         for folders in ("core/", ["core"], ["/core/"], ["../core/"], [".git/"], [7]):
@@ -445,7 +448,7 @@ class Staging(Case):
         self.refused(plan, "failed in the middle")
 
     def test_scratch_must_be_private(self):
-        for mode in (0o755, 0o770, 0o500):
+        for mode in (0o755, 0o770, 0o500) if os.name == "posix" else ():     # Windows: test_files.py
             self.scratch.chmod(mode)
             with self.assertRaisesRegex(ValueError, "mode 0700"):
                 self.begin()
@@ -641,7 +644,9 @@ class Interrupted(Case):
         outside = self.base / "outside"
         outside.mkdir()
         (outside / "file").write_text("Kept.")
-        kept = [made("okfy-plan-short"), made(text={"bundle": "0" * 64}), made(text={"name": "other"}), made(mode=0o755)]
+        kept = [made("okfy-plan-short"), made(text={"bundle": "0" * 64}), made(text={"name": "other"})]
+        if os.name == "posix":
+            kept.append(made(mode=0o755))
         kept.append(made())
         (kept[-1] / "extra").touch()
         kept.append(made())

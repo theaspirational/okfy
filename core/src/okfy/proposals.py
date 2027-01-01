@@ -19,7 +19,7 @@ from okfy import files, frontmatter, memory
 from okfy.actor import (MAX_ACTOR_CHARS, check_actor, check_owner_actor, owner_actor,
                         utc_now)
 from okfy.bm25 import tokenize
-from okfy.bundle import PROPOSAL_DIR, RESERVED_ID_ROOTS, Bundle, Concept
+from okfy.bundle import PROPOSAL_DIR, RESERVED_ID_ROOTS, Bundle, Concept, hidden
 from okfy.cluster import _alias_keys, _jaccard, _title_key
 from okfy.gitenv import run_git
 from okfy.ids import IDENTITY_KEYS, carries_okf_id, new_id as mint_id
@@ -2535,7 +2535,7 @@ def _write_direct(bundle: Bundle, concept_id: str, actor: str, expect_sha256: st
         raise ValueError(
             f"{E_DIRECT_DISABLED}: this bundle defines no direct lane in "
             f"meta/purpose.md, so nothing lands without review — {propose_instead}")
-    if str(concept_id).split("/")[0] in RESERVED_ID_ROOTS:
+    if hidden(str(concept_id)) or str(concept_id).split("/")[0] in RESERVED_ID_ROOTS:
         raise ValueError(
             f"{E_DIRECT_LANE}: {concept_id} is under a reserved directory, "
             f"which is never written directly — {propose_instead}")

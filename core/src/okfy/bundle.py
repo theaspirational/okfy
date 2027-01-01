@@ -81,9 +81,14 @@ def page_text(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
+def hidden(name: str) -> bool:
+    """A name at the bundle root that another program keeps its own things under: nothing of the bundle is there."""
+    return name.startswith(".")
+
+
 def _is_concept_path(parts: tuple[str, ...], include_drafts=False, include_proposals=False) -> bool:
     """Whether the .md file at these path parts below the bundle root holds a concept."""
-    if parts[0] in SKIP_DIRS or parts[0] in RESERVED_DIRS or parts[-1] in RESERVED_FILES:
+    if hidden(parts[0]) or parts[0] in RESERVED_DIRS or parts[-1] in RESERVED_FILES:
         return False
     if len(parts) == 1 and parts[0] in ROOT_DOC_FILES:
         return False
@@ -240,7 +245,7 @@ def listing_paths(bundle, unreadable: list[str]):
     the root); other entries name concept ids or refused symlink paths.
     """
     pending = [bundle.root]
-    excluded = SKIP_DIRS | RESERVED_DIRS | {DRAFT_DIR, PROPOSAL_DIR}
+    excluded = RESERVED_DIRS | {DRAFT_DIR, PROPOSAL_DIR}
     while pending:
         directory = pending.pop()
         rel_dir = directory.relative_to(bundle.root).as_posix()
@@ -252,7 +257,7 @@ def listing_paths(bundle, unreadable: list[str]):
             continue
         for entry in children:
             path = directory / entry.name
-            if directory == bundle.root and entry.name in excluded:
+            if directory == bundle.root and (hidden(entry.name) or entry.name in excluded):
                 continue
             rel = path.relative_to(bundle.root).as_posix()
             try:

@@ -151,7 +151,7 @@ import re
 import shlex
 from pathlib import Path
 
-from okfy.bundle import SKIP_DIRS, Bundle
+from okfy.bundle import Bundle, hidden
 
 SCHEMA = "okfy-transcript-lint@1"
 LABEL = "observed tool calls and id-shaped strings — not what the agent understood"
@@ -182,7 +182,7 @@ def _top_dirs(bundle: Bundle) -> set[str]:
     """Immediate subdirectories of the bundle root — the universe a cited
     id's first segment must belong to. Read-only: a directory listing."""
     return {p.name for p in bundle.root.iterdir()
-           if p.is_dir() and p.name not in SKIP_DIRS}
+           if p.is_dir() and not hidden(p.name)}
 
 
 def _bash_show_concept_id(tokens: list[str]) -> str | None:

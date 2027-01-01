@@ -129,8 +129,13 @@ class Fixture(unittest.TestCase):
         return self.git("show", f"HEAD:{LEDGER}")
 
     def snapshot(self):
-        return {str(p): (p.lstat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+        return {str(p): (p.lstat().st_mtime_ns, p.read_bytes() if p.is_file() and not self.locked(p) else None)
                 for p in self.root.rglob("*")}
+
+    @staticmethod
+    def locked(path):
+        """Windows: nobody reads the file of a lock that somebody holds."""
+        return os.name == "nt" and path.name == "review.lock"
 
     def look(self, server=None):
         """The tool's answer, after checking that it changed and quoted nothing."""
@@ -990,7 +995,7 @@ class Reconcile(SalvageFixture):
             other = self.root / "other"
             other.write_bytes(base[:40])
             other.replace(self.ledger)
-        for change, left in ((append, base[:40] + b"mine"), (swap, base[:40]), (self.ledger.unlink, None),
+        for change, left in ((append, base[:40] + b"mine"), (swap, base[:40]), (self.ledger.unlink, None if os.name == "posix" else base[:40]),
                              (lambda: self.git("commit", "-q", "--allow-empty", "-m", "x"), base[:40])):
             out = racing(change)
             self.assertEqual(out["effect"], "refused", out)

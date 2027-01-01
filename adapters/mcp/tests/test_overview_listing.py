@@ -271,7 +271,7 @@ def _review_wire(root, calls):
     return [_data(r) for r in results]
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="permissions do not stop root")
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="permissions do not stop root, and Windows has none")
 def test_wire_denied_directory_is_incomplete_and_recovers(root):
     sealed = root / "sealed"
     sealed.mkdir()
